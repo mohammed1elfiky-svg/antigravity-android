@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Orbit ring -->
+    <path
+        android:pathData="M24,66 C28,44 74,30 84,44 C90,52 72,72 44,74 C30,75 22,72 24,66 Z"
+        android:strokeWidth="3.5"
+        android:strokeColor="#38BDF8"
+        android:fillColor="#00000000" />
+    <!-- Stylized rising 'A' / antigravity arrow -->
+    <path
+        android:pathData="M54,26 L73,74 L63,74 L58.5,62 L49.5,62 L45,74 L35,74 Z M54,41 L51,54 L57,54 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="54"
+                android:startY="26"
+                android:endX="54"
+                android:endY="74"
+                android:type="linear">
+                <item android:color="#E0F2FE" android:offset="0.0" />
+                <item android:color="#818CF8" android:offset="0.6" />
+                <item android:color="#6366F1" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Floating spark dot -->
+    <path
+        android:pathData="M77,31 m-4,0 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0"
+        android:fillColor="#38BDF8" />
+</vector>
