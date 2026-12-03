@@ -60,11 +60,12 @@ chmod +x install.sh
 
 ## 2. تطبيق الأندرويد (التحميل والبناء)
 
-### التحميل المباشر (APK)
-- **[تحميل Antigravity-Launcher-v1.0.0.apk](https://github.com/mohammed1elfiky-svg/antigravity-android/raw/main/releases/Antigravity-Launcher-v1.0.0.apk)**
+### التحميل المباشر (APK — الإصدار v2.0.0 Native)
+- **[تحميل Antigravity-Mobile-v2.0.0.apk](https://github.com/mohammed1elfiky-svg/antigravity-android/raw/main/releases/Antigravity-Mobile-v2.0.0.apk)**
 
 1. افتح رابط التحميل من متصفح جوالك الأندرويد.
 2. ثبّت الملف ووافق على التثبيت من مصادر غير معروفة عند الطلب.
+3. شغّل Tailscale على جوالك ثم أدخل `Tailscale IP` و `Port` و `AUTH_TOKEN` في تبويب **الإعدادات** داخل التطبيق.
 
 ### البناء من الكود المصدري
 تأكد من تثبيت **JDK 17+** و **Android SDK (API 35)** ثم نفّذ:

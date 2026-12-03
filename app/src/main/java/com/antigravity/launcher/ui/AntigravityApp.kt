@@ -3,15 +3,14 @@ package com.antigravity.launcher.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Bookmarks
-import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -27,7 +26,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,23 +36,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.antigravity.launcher.data.ProjectShortcut
 import com.antigravity.launcher.data.PromptTemplate
-import com.antigravity.launcher.data.UrlUtils
 import com.antigravity.launcher.ui.components.ImportBackupDialog
 import com.antigravity.launcher.ui.components.PromptEditorDialog
-import com.antigravity.launcher.ui.components.ShortcutEditorDialog
-import com.antigravity.launcher.ui.screens.HomeScreen
+import com.antigravity.launcher.ui.screens.ChatScreen
+import com.antigravity.launcher.ui.screens.McpScreen
 import com.antigravity.launcher.ui.screens.PromptsScreen
 import com.antigravity.launcher.ui.screens.SettingsScreen
-import com.antigravity.launcher.ui.screens.ShortcutsScreen
 import com.antigravity.launcher.ui.theme.CosmicColors
 import kotlinx.coroutines.launch
 
 private enum class AppTab(val title: String, val icon: ImageVector) {
-    HOME("الرئيسية", Icons.Rounded.Home),
-    SHORTCUTS("المشاريع", Icons.Rounded.Bookmarks),
+    CHAT("المحادثة", Icons.AutoMirrored.Rounded.Chat),
     PROMPTS("القوالب", Icons.Rounded.AutoAwesome),
+    MCP("MCP", Icons.Rounded.Extension),
     SETTINGS("الإعدادات", Icons.Rounded.Settings)
 }
 
@@ -62,21 +57,16 @@ private enum class AppTab(val title: String, val icon: ImageVector) {
 @Composable
 fun AntigravityApp(
     viewModel: MainViewModel,
-    onLaunchUrl: (url: String, preferredBrowserPackage: String) -> Result<Unit>
+    onLaunchWebFallback: (url: String, preferredBrowserPackage: String) -> Result<Unit>
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
-    var currentTab by remember { mutableStateOf(AppTab.HOME) }
-    var showShortcutDialog by remember { mutableStateOf(false) }
-    var editingShortcut by remember { mutableStateOf<ProjectShortcut?>(null) }
-    var prefilledShortcutUrl by remember { mutableStateOf<String?>(null) }
-
+    var currentTab by remember { mutableStateOf(AppTab.CHAT) }
     var showPromptDialog by remember { mutableStateOf(false) }
     var editingPrompt by remember { mutableStateOf<PromptTemplate?>(null) }
-
     var showImportDialog by remember { mutableStateOf(false) }
 
     fun showMessage(msg: String) {
@@ -91,23 +81,6 @@ fun AntigravityApp(
         clipboard?.setPrimaryClip(ClipData.newPlainText(label, text))
     }
 
-    fun openUrl(url: String) {
-        val result = onLaunchUrl(url, uiState.settings.preferredBrowserPackage)
-        if (result.isFailure) {
-            showMessage("تعذّر فتح الرابط — تأكد من تثبيت متصفح على جهازك")
-        }
-    }
-
-    // Handle URLs shared into the app via Android Share Sheet
-    LaunchedEffect(uiState.pendingSharedUrl) {
-        val sharedUrl = uiState.pendingSharedUrl ?: return@LaunchedEffect
-        editingShortcut = null
-        prefilledShortcutUrl = sharedUrl
-        showShortcutDialog = true
-        currentTab = AppTab.SHORTCUTS
-        viewModel.clearPendingSharedUrl()
-    }
-
     Scaffold(
         containerColor = CosmicColors.Background,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
@@ -116,10 +89,10 @@ fun AntigravityApp(
                 title = {
                     Text(
                         text = when (currentTab) {
-                            AppTab.HOME -> "Antigravity"
-                            AppTab.SHORTCUTS -> "المشاريع والروابط"
-                            AppTab.PROMPTS -> "مكتبة قوالب الأوامر"
-                            AppTab.SETTINGS -> "الإعدادات"
+                            AppTab.CHAT -> "Antigravity"
+                            AppTab.PROMPTS -> "قوالب الأوامر"
+                            AppTab.MCP -> "خوادم MCP"
+                            AppTab.SETTINGS -> "الإعدادات والربط"
                         },
                         style = MaterialTheme.typography.titleLarge
                     )
@@ -131,33 +104,17 @@ fun AntigravityApp(
             )
         },
         floatingActionButton = {
-            when (currentTab) {
-                AppTab.SHORTCUTS -> {
-                    FloatingActionButton(
-                        onClick = {
-                            editingShortcut = null
-                            prefilledShortcutUrl = null
-                            showShortcutDialog = true
-                        },
-                        containerColor = CosmicColors.Primary,
-                        contentColor = Color.White
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = "إضافة اختصار")
-                    }
+            if (currentTab == AppTab.PROMPTS) {
+                FloatingActionButton(
+                    onClick = {
+                        editingPrompt = null
+                        showPromptDialog = true
+                    },
+                    containerColor = CosmicColors.Primary,
+                    contentColor = Color.White
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = "إضافة قالب")
                 }
-                AppTab.PROMPTS -> {
-                    FloatingActionButton(
-                        onClick = {
-                            editingPrompt = null
-                            showPromptDialog = true
-                        },
-                        containerColor = CosmicColors.Primary,
-                        contentColor = Color.White
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = "إضافة قالب")
-                    }
-                }
-                else -> Unit
             }
         },
         bottomBar = {
@@ -169,7 +126,12 @@ fun AntigravityApp(
                     val selected = currentTab == tab
                     NavigationBarItem(
                         selected = selected,
-                        onClick = { currentTab = tab },
+                        onClick = {
+                            currentTab = tab
+                            if (tab == AppTab.MCP && uiState.settings.isServerConfigured) {
+                                viewModel.refreshMcpServers()
+                            }
+                        },
                         icon = { Icon(tab.icon, contentDescription = tab.title) },
                         label = { Text(tab.title) },
                         colors = NavigationBarItemDefaults.colors(
@@ -190,73 +152,39 @@ fun AntigravityApp(
                 .padding(innerPadding)
         ) {
             when (currentTab) {
-                AppTab.HOME -> {
-                    HomeScreen(
+                AppTab.CHAT -> {
+                    ChatScreen(
                         uiState = uiState,
-                        onLaunchUrl = { openUrl(it) },
-                        onPasteAndLaunch = {
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            val clipText = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                            val extracted = UrlUtils.extractFirstUrl(clipText)
-                            if (extracted != null) {
-                                openUrl(extracted)
-                            } else {
-                                showMessage("لا يوجد رابط صالح في الحافظة حالياً")
+                        onDraftChange = { viewModel.updateComposerDraft(it) },
+                        onInsertSlashCommand = { viewModel.insertIntoComposer(it) },
+                        onSend = {
+                            if (!viewModel.sendCurrentPrompt()) {
+                                showMessage("تعذّر الإرسال — تحقق من اتصالك بخادم الجسر")
                             }
                         },
-                        onSlashCommandClick = { cmd ->
-                            copyToClipboard(cmd.title, cmd.command)
-                            if (uiState.settings.slashCopyAndOpen) {
-                                showMessage("تم نسخ ${cmd.command.trim()} — جارٍ فتح Antigravity")
-                                openUrl(uiState.settings.defaultUrl)
-                            } else {
-                                showMessage("تم نسخ الأمر ${cmd.command.trim()} إلى الحافظة")
-                            }
+                        onCancelTask = {
+                            viewModel.cancelCurrentTask()
+                            showMessage("جارٍ إيقاف المهمة على السيرفر...")
                         },
-                        onToggleSlashAutoOpen = { viewModel.setSlashCopyAndOpen(it) },
-                        onCopyPrompt = { prompt, openAfter ->
-                            copyToClipboard(prompt.title, prompt.content)
-                            if (openAfter) {
-                                showMessage("تم نسخ القالب — ألصقه مباشرة في المحادثة")
-                                openUrl(uiState.settings.defaultUrl)
-                            } else {
-                                showMessage("تم نسخ القالب إلى الحافظة")
-                            }
+                        onSelectWorkspace = {
+                            viewModel.selectWorkspace(it)
+                            showMessage("تم اختيار المشروع")
                         },
-                        onAddShortcutClick = {
-                            editingShortcut = null
-                            prefilledShortcutUrl = null
-                            showShortcutDialog = true
+                        onNewSession = {
+                            viewModel.startNewSession()
+                            showMessage("بدأت محادثة جديدة")
                         },
-                        onViewAllShortcuts = { currentTab = AppTab.SHORTCUTS },
-                        onViewAllPrompts = { currentTab = AppTab.PROMPTS }
-                    )
-                }
-
-                AppTab.SHORTCUTS -> {
-                    ShortcutsScreen(
-                        shortcuts = uiState.shortcuts,
-                        onLaunchUrl = { openUrl(it) },
-                        onEdit = {
-                            editingShortcut = it
-                            prefilledShortcutUrl = null
-                            showShortcutDialog = true
+                        onAttachSession = { sid ->
+                            viewModel.attachToSession(sid)
+                            showMessage("تم الربط بالجلسة #$sid")
                         },
-                        onTogglePin = {
-                            viewModel.toggleShortcutPin(it.id)
-                            showMessage(if (it.pinned) "تم إلغاء التثبيت" else "تم التثبيت في الرئيسية")
+                        onReconnect = {
+                            viewModel.connectAndSync { _, msg -> showMessage(msg) }
                         },
-                        onShare = { shortcut ->
-                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_SUBJECT, shortcut.title)
-                                putExtra(Intent.EXTRA_TEXT, "${shortcut.title}\n${shortcut.url}")
-                            }
-                            context.startActivity(Intent.createChooser(shareIntent, "مشاركة الرابط"))
-                        },
-                        onDelete = {
-                            viewModel.deleteShortcut(it.id)
-                            showMessage("تم حذف الاختصار")
+                        onOpenSettings = { currentTab = AppTab.SETTINGS },
+                        onCopyMessage = { text ->
+                            copyToClipboard("Antigravity Output", text)
+                            showMessage("تم نسخ النص إلى الحافظة")
                         }
                     )
                 }
@@ -264,14 +192,14 @@ fun AntigravityApp(
                 AppTab.PROMPTS -> {
                     PromptsScreen(
                         prompts = uiState.prompts,
-                        onCopyPrompt = { prompt, openAfter ->
+                        onCopyPrompt = { prompt ->
                             copyToClipboard(prompt.title, prompt.content)
-                            if (openAfter) {
-                                showMessage("تم نسخ القالب — جارٍ فتح Antigravity")
-                                openUrl(uiState.settings.defaultUrl)
-                            } else {
-                                showMessage("تم نسخ القالب إلى الحافظة")
-                            }
+                            showMessage("تم نسخ القالب إلى الحافظة")
+                        },
+                        onUseInChat = { prompt ->
+                            viewModel.updateComposerDraft(prompt.content)
+                            currentTab = AppTab.CHAT
+                            showMessage("تم تجهيز القالب في المحادثة — اضغط إرسال")
                         },
                         onEdit = {
                             editingPrompt = it
@@ -284,28 +212,38 @@ fun AntigravityApp(
                     )
                 }
 
+                AppTab.MCP -> {
+                    McpScreen(
+                        uiState = uiState,
+                        onRefresh = { viewModel.refreshMcpServers() },
+                        onAddGithubMcp = { token ->
+                            viewModel.addGithubMcp(token) { _, msg -> showMessage(msg) }
+                        },
+                        onAddCustomMcp = { name, cmd, args, url ->
+                            viewModel.addCustomMcp(name, cmd, args, url) { _, msg -> showMessage(msg) }
+                        },
+                        onDeleteMcp = { name ->
+                            viewModel.deleteMcpServer(name) { _, msg -> showMessage(msg) }
+                        },
+                        onOpenSettings = { currentTab = AppTab.SETTINGS }
+                    )
+                }
+
                 AppTab.SETTINGS -> {
                     SettingsScreen(
                         uiState = uiState,
-                        onSaveDefaultUrl = { raw ->
-                            val saved = viewModel.updateDefaultUrl(raw)
-                            if (saved) showMessage("تم حفظ الرابط الافتراضي")
-                            saved
+                        onSaveAndConnect = { host, port, token ->
+                            viewModel.saveServerConfigAndConnect(host, port, token) { ok, msg ->
+                                showMessage(msg)
+                                if (ok) {
+                                    currentTab = AppTab.CHAT
+                                }
+                            }
                         },
-                        onResetDefaultUrl = {
-                            viewModel.resetDefaultUrl()
-                            showMessage("تمت استعادة الرابط الافتراضي")
-                        },
-                        onToggleAutoLaunch = { viewModel.setAutoLaunchOnStart(it) },
-                        onToggleSlashAutoOpen = { viewModel.setSlashCopyAndOpen(it) },
                         onToggleKeepScreenOn = { viewModel.setKeepScreenOn(it) },
-                        onSelectBrowser = {
-                            viewModel.setPreferredBrowser(it)
-                            showMessage("تم تحديث المتصفح المفضل")
-                        },
-                        onRefreshBrowsers = {
-                            viewModel.refreshBrowsers()
-                            showMessage("تم تحديث قائمة المتصفحات")
+                        onOpenWebFallback = { url ->
+                            val res = onLaunchWebFallback(url, uiState.settings.preferredBrowserPackage)
+                            if (res.isFailure) showMessage("تعذّر فتح المتصفح")
                         },
                         onExportBackup = {
                             viewModel.exportBackup { json ->
@@ -318,25 +256,6 @@ fun AntigravityApp(
                 }
             }
         }
-    }
-
-    if (showShortcutDialog) {
-        ShortcutEditorDialog(
-            initial = editingShortcut,
-            prefilledUrl = prefilledShortcutUrl,
-            onDismiss = {
-                showShortcutDialog = false
-                editingShortcut = null
-                prefilledShortcutUrl = null
-            },
-            onSave = { shortcut ->
-                viewModel.saveShortcut(shortcut)
-                showShortcutDialog = false
-                editingShortcut = null
-                prefilledShortcutUrl = null
-                showMessage("تم حفظ الاختصار بنجاح")
-            }
-        )
     }
 
     if (showPromptDialog) {
@@ -361,11 +280,7 @@ fun AntigravityApp(
             onImport = { rawJson ->
                 viewModel.importBackup(rawJson) { success ->
                     showImportDialog = false
-                    if (success) {
-                        showMessage("تمت استعادة النسخة الاحتياطية بنجاح")
-                    } else {
-                        showMessage("فشل الاستيراد — تأكد من صحة نص JSON")
-                    }
+                    showMessage(if (success) "تمت استعادة النسخة الاحتياطية" else "فشل الاستيراد — تأكد من JSON")
                 }
             }
         )

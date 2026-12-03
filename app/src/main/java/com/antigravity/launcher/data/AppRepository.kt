@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -24,6 +25,10 @@ class AppRepository(private val context: Context) {
     }
 
     private object Keys {
+        val SERVER_HOST = stringPreferencesKey("server_host")
+        val SERVER_PORT = intPreferencesKey("server_port")
+        val AUTH_TOKEN = stringPreferencesKey("auth_token")
+        val SELECTED_WORKSPACE = stringPreferencesKey("selected_workspace")
         val DEFAULT_URL = stringPreferencesKey("default_url")
         val AUTO_LAUNCH = booleanPreferencesKey("auto_launch_on_start")
         val SLASH_COPY_AND_OPEN = booleanPreferencesKey("slash_copy_and_open")
@@ -35,10 +40,14 @@ class AppRepository(private val context: Context) {
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         AppSettings(
+            serverHost = prefs[Keys.SERVER_HOST] ?: "",
+            serverPort = prefs[Keys.SERVER_PORT] ?: 8765,
+            authToken = prefs[Keys.AUTH_TOKEN] ?: "",
+            selectedWorkspace = prefs[Keys.SELECTED_WORKSPACE] ?: "",
             defaultUrl = prefs[Keys.DEFAULT_URL] ?: DEFAULT_ANTIGRAVITY_URL,
             autoLaunchOnStart = prefs[Keys.AUTO_LAUNCH] ?: false,
             slashCopyAndOpen = prefs[Keys.SLASH_COPY_AND_OPEN] ?: true,
-            keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: false,
+            keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
             preferredBrowserPackage = prefs[Keys.PREFERRED_BROWSER] ?: ""
         )
     }
@@ -67,6 +76,10 @@ class AppRepository(private val context: Context) {
         val current = settingsFlow.first()
         val updated = transform(current)
         context.dataStore.edit { prefs ->
+            prefs[Keys.SERVER_HOST] = updated.serverHost
+            prefs[Keys.SERVER_PORT] = updated.serverPort
+            prefs[Keys.AUTH_TOKEN] = updated.authToken
+            prefs[Keys.SELECTED_WORKSPACE] = updated.selectedWorkspace
             prefs[Keys.DEFAULT_URL] = updated.defaultUrl
             prefs[Keys.AUTO_LAUNCH] = updated.autoLaunchOnStart
             prefs[Keys.SLASH_COPY_AND_OPEN] = updated.slashCopyAndOpen
@@ -88,9 +101,10 @@ class AppRepository(private val context: Context) {
     }
 
     suspend fun exportBackupJson(): String {
+        val currentSettings = settingsFlow.first().copy(authToken = "") // Never export secret token in plaintext backup
         val backup = AppBackupData(
-            version = 1,
-            settings = settingsFlow.first(),
+            version = 2,
+            settings = currentSettings,
             shortcuts = shortcutsFlow.first(),
             prompts = promptsFlow.first()
         )
@@ -100,20 +114,17 @@ class AppRepository(private val context: Context) {
     suspend fun importBackupJson(rawJson: String): Result<AppBackupData> {
         return runCatching {
             val backup = json.decodeFromString<AppBackupData>(rawJson.trim())
+            val existing = settingsFlow.first()
             val safeDefaultUrl = UrlUtils.normalizeUrl(backup.settings.defaultUrl) ?: DEFAULT_ANTIGRAVITY_URL
-            val cleanSettings = backup.settings.copy(defaultUrl = safeDefaultUrl)
-            val cleanShortcuts = backup.shortcuts.mapNotNull { item ->
-                val safeUrl = UrlUtils.normalizeUrl(item.url) ?: return@mapNotNull null
-                item.copy(url = safeUrl)
-            }
+            val cleanSettings = backup.settings.copy(
+                defaultUrl = safeDefaultUrl,
+                authToken = backup.settings.authToken.ifBlank { existing.authToken }
+            )
             updateSettings { cleanSettings }
-            if (cleanShortcuts.isNotEmpty()) {
-                saveShortcuts(cleanShortcuts)
-            }
             if (backup.prompts.isNotEmpty()) {
                 savePrompts(backup.prompts)
             }
-            backup.copy(settings = cleanSettings, shortcuts = cleanShortcuts)
+            backup.copy(settings = cleanSettings)
         }
     }
 }

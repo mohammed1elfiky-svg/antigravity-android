@@ -1,5 +1,6 @@
 package com.antigravity.launcher.data
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.util.UUID
 
@@ -29,12 +30,19 @@ data class SlashCommandItem(
 
 @Serializable
 data class AppSettings(
+    val serverHost: String = "",
+    val serverPort: Int = 8765,
+    val authToken: String = "",
+    val selectedWorkspace: String = "",
     val defaultUrl: String = DEFAULT_ANTIGRAVITY_URL,
     val autoLaunchOnStart: Boolean = false,
     val slashCopyAndOpen: Boolean = true,
-    val keepScreenOn: Boolean = false,
-    val preferredBrowserPackage: String = "" // empty = auto-select best Custom Tabs browser
-)
+    val keepScreenOn: Boolean = true,
+    val preferredBrowserPackage: String = ""
+) {
+    val isServerConfigured: Boolean
+        get() = serverHost.isNotBlank() && authToken.isNotBlank() && serverPort in 1..65535
+}
 
 data class BrowserOption(
     val packageName: String,
@@ -43,11 +51,115 @@ data class BrowserOption(
 
 @Serializable
 data class AppBackupData(
-    val version: Int = 1,
+    val version: Int = 2,
     val settings: AppSettings = AppSettings(),
     val shortcuts: List<ProjectShortcut> = emptyList(),
     val prompts: List<PromptTemplate> = emptyList()
 )
+
+// --- Server Bridge API DTOs ---
+
+@Serializable
+data class AgyHealthInfo(
+    val available: Boolean = false,
+    val path: String? = null,
+    val version: String? = null
+)
+
+@Serializable
+data class HealthResponse(
+    val status: String = "unknown",
+    val version: String = "",
+    @SerialName("tailscale_host") val tailscaleHost: String = "",
+    val port: Int = 8765,
+    @SerialName("uptime_seconds") val uptimeSeconds: Double = 0.0,
+    val agy: AgyHealthInfo = AgyHealthInfo(),
+    @SerialName("active_tasks") val activeTasks: Int = 0,
+    @SerialName("total_sessions") val totalSessions: Int = 0
+)
+
+@Serializable
+data class WorkspaceDto(
+    val name: String,
+    val path: String,
+    val exists: Boolean = true,
+    @SerialName("is_git_repo") val isGitRepo: Boolean = false,
+    @SerialName("git_branch") val gitBranch: String? = null
+)
+
+@Serializable
+data class WorkspacesResponse(
+    val count: Int = 0,
+    val workspaces: List<WorkspaceDto> = emptyList()
+)
+
+@Serializable
+data class SessionSummaryDto(
+    @SerialName("session_id") val sessionId: String,
+    val workspace: String,
+    val status: String,
+    @SerialName("created_at") val createdAt: Double = 0.0,
+    @SerialName("updated_at") val updatedAt: Double = 0.0,
+    @SerialName("last_exit_code") val lastExitCode: Int? = null,
+    @SerialName("history_count") val historyCount: Int = 0
+)
+
+@Serializable
+data class SessionsResponse(
+    val sessions: List<SessionSummaryDto> = emptyList()
+)
+
+@Serializable
+data class McpServerEntryDto(
+    val command: String? = null,
+    val args: List<String> = emptyList(),
+    val env: Map<String, String> = emptyMap(),
+    val serverUrl: String? = null,
+    val url: String? = null,
+    val disabled: Boolean = false
+)
+
+@Serializable
+data class McpListResponse(
+    @SerialName("config_path") val configPath: String = "",
+    val exists: Boolean = false,
+    @SerialName("backup_path") val backupPath: String? = null,
+    val servers: Map<String, McpServerEntryDto> = emptyMap()
+)
+
+@Serializable
+data class McpUpsertRequest(
+    val name: String? = null,
+    val template: String? = null,
+    val command: String? = null,
+    val args: List<String>? = null,
+    val env: Map<String, String>? = null,
+    val url: String? = null,
+    @SerialName("github_token") val githubToken: String? = null
+)
+
+// --- Native Chat UI Models ---
+
+enum class ChatRole {
+    USER,
+    AGENT,
+    SYSTEM
+}
+
+data class ChatMessage(
+    val id: String = UUID.randomUUID().toString(),
+    val role: ChatRole,
+    val text: String,
+    val isError: Boolean = false
+)
+
+enum class ConnectionState {
+    UNCONFIGURED,
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    ERROR
+}
 
 const val DEFAULT_ANTIGRAVITY_URL = "https://antigravity.google"
 
@@ -83,14 +195,6 @@ object DefaultData {
             note = "الصفحة الرئيسية لبدء المحادثات والمشاريع",
             pinned = true,
             colorIndex = 0
-        ),
-        ProjectShortcut(
-            id = "shortcut-docs",
-            title = "توثيق Antigravity",
-            url = "https://antigravity.google/docs/",
-            note = "دليل الاستخدام والأدوات والإعدادات",
-            pinned = true,
-            colorIndex = 1
         )
     )
 
@@ -120,10 +224,10 @@ object DefaultData {
             content = "/goal أريد تنفيذ المهمة التالية بالكامل مع التأكد من نجاح البناء والاختبارات قبل التوقف:\n"
         ),
         PromptTemplate(
-            id = "prompt-ui",
-            title = "تحسين واجهة المستخدم",
-            category = "تصميم",
-            content = "حسّن تصميم واجهة [اسم الشاشة/الصفحة] لتكون عصرية وسهلة الاستخدام على الجوال مع دعم كامل للغة العربية (RTL) والوضع الداكن."
+            id = "prompt-git",
+            title = "حالة Git وآخر التغييرات",
+            category = "Git",
+            content = "اعرض لي git status وآخر 5 commits مع ملخص مختصر للتغييرات الحالية."
         )
     )
 }

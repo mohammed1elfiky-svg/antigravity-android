@@ -16,10 +16,10 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -47,7 +47,8 @@ import com.antigravity.launcher.ui.theme.CosmicColors
 @Composable
 fun PromptsScreen(
     prompts: List<PromptTemplate>,
-    onCopyPrompt: (PromptTemplate, Boolean) -> Unit,
+    onCopyPrompt: (PromptTemplate) -> Unit,
+    onUseInChat: (PromptTemplate) -> Unit,
     onEdit: (PromptTemplate) -> Unit,
     onDelete: (PromptTemplate) -> Unit
 ) {
@@ -124,8 +125,8 @@ fun PromptsScreen(
             items(filtered, key = { it.id }) { prompt ->
                 PromptItemCard(
                     prompt = prompt,
-                    onCopyOnly = { onCopyPrompt(prompt, false) },
-                    onCopyAndOpen = { onCopyPrompt(prompt, true) },
+                    onCopyOnly = { onCopyPrompt(prompt) },
+                    onUseInChat = { onUseInChat(prompt) },
                     onEdit = { onEdit(prompt) },
                     onDelete = { onDelete(prompt) }
                 )
@@ -138,7 +139,7 @@ fun PromptsScreen(
 private fun PromptItemCard(
     prompt: PromptTemplate,
     onCopyOnly: () -> Unit,
-    onCopyAndOpen: () -> Unit,
+    onUseInChat: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -229,13 +230,13 @@ private fun PromptItemCard(
                 }
 
                 Button(
-                    onClick = onCopyAndOpen,
+                    onClick = onUseInChat,
                     modifier = Modifier.weight(1.4f),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Icon(Icons.Rounded.RocketLaunch, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("نسخ وفتح")
+                    Text("استخدام في المحادثة")
                 }
             }
         }
