@@ -1,3 +1,4 @@
+# Android / Gradle
 *.iml
 .gradle
 /local.properties
@@ -10,3 +11,20 @@
 .cxx
 *.jks
 *.keystore
+
+# Server Bridge / Python / Sensitive files
+.env
+.env.*
+!.env.example
+!server/.env.example
+server/.env
+server/.venv/
+server/venv/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.bak
+*.log
