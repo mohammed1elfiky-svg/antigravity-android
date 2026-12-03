@@ -3,7 +3,9 @@ package com.antigravity.launcher.network
 import com.antigravity.launcher.data.HealthResponse
 import com.antigravity.launcher.data.McpListResponse
 import com.antigravity.launcher.data.McpUpsertRequest
+import com.antigravity.launcher.data.ModelsResponse
 import com.antigravity.launcher.data.SessionsResponse
+import com.antigravity.launcher.data.UsageResponse
 import com.antigravity.launcher.data.WorkspacesResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -20,6 +22,8 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.io.IOException
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 
 object BridgeFormatting {
@@ -38,11 +42,26 @@ object BridgeFormatting {
             .trim()
     }
 
+    fun encodeQueryParam(value: String): String =
+        URLEncoder.encode(value, StandardCharsets.UTF_8.name())
+
     fun httpBaseUrl(host: String, port: Int): String = "http://${normalizeHost(host)}:$port"
 
-    fun wsChatUrl(host: String, port: Int, sessionId: String? = null): String {
+    fun wsChatUrl(
+        host: String,
+        port: Int,
+        sessionId: String? = null,
+        workspace: String? = null
+    ): String {
         val base = "ws://${normalizeHost(host)}:$port/ws/chat"
-        return if (!sessionId.isNullOrBlank()) "$base?session_id=$sessionId" else base
+        val params = mutableListOf<String>()
+        if (!sessionId.isNullOrBlank()) {
+            params.add("session_id=${encodeQueryParam(sessionId)}")
+        }
+        if (!workspace.isNullOrBlank()) {
+            params.add("workspace=${encodeQueryParam(workspace)}")
+        }
+        return if (params.isEmpty()) base else "$base?${params.joinToString("&")}"
     }
 }
 
@@ -77,8 +96,46 @@ class BridgeClient {
     suspend fun getWorkspaces(host: String, port: Int, token: String): Result<WorkspacesResponse> =
         getJson("${BridgeFormatting.httpBaseUrl(host, port)}/api/workspaces", token)
 
-    suspend fun getSessions(host: String, port: Int, token: String): Result<SessionsResponse> =
-        getJson("${BridgeFormatting.httpBaseUrl(host, port)}/api/sessions", token)
+    suspend fun getSessions(
+        host: String,
+        port: Int,
+        token: String,
+        workspace: String? = null
+    ): Result<SessionsResponse> {
+        val base = "${BridgeFormatting.httpBaseUrl(host, port)}/api/sessions"
+        val url = if (!workspace.isNullOrBlank()) {
+            "$base?workspace=${BridgeFormatting.encodeQueryParam(workspace)}"
+        } else {
+            base
+        }
+        return getJson(url, token)
+    }
+
+    suspend fun getModels(
+        host: String,
+        port: Int,
+        token: String,
+        refresh: Boolean = false
+    ): Result<ModelsResponse> {
+        val base = "${BridgeFormatting.httpBaseUrl(host, port)}/api/models"
+        val url = if (refresh) "$base?refresh=true" else base
+        return getJson(url, token)
+    }
+
+    suspend fun getUsage(
+        host: String,
+        port: Int,
+        token: String,
+        refresh: Boolean = false,
+        model: String? = null
+    ): Result<UsageResponse> {
+        val base = "${BridgeFormatting.httpBaseUrl(host, port)}/api/usage"
+        val params = mutableListOf<String>()
+        if (refresh) params.add("refresh=true")
+        if (!model.isNullOrBlank()) params.add("model=${BridgeFormatting.encodeQueryParam(model)}")
+        val url = if (params.isEmpty()) base else "$base?${params.joinToString("&")}"
+        return getJson(url, token)
+    }
 
     suspend fun getMcpServers(host: String, port: Int, token: String): Result<McpListResponse> =
         getJson("${BridgeFormatting.httpBaseUrl(host, port)}/api/mcp", token)
@@ -154,11 +211,12 @@ class BridgeClient {
         port: Int,
         token: String,
         sessionId: String? = null,
+        workspace: String? = null,
         onEvent: (BridgeWsEvent) -> Unit
     ) {
         disconnectWebSocket()
         val request = Request.Builder()
-            .url(BridgeFormatting.wsChatUrl(host, port, sessionId))
+            .url(BridgeFormatting.wsChatUrl(host, port, sessionId, workspace))
             .header("Authorization", "Bearer $token")
             .build()
 
@@ -195,12 +253,20 @@ class BridgeClient {
         )
     }
 
-    fun sendPrompt(prompt: String, workspace: String?, sessionId: String?): Boolean {
+    fun sendPrompt(
+        prompt: String,
+        workspace: String?,
+        sessionId: String?,
+        model: String? = null,
+        thinkingLevel: String? = null
+    ): Boolean {
         val payload = buildJsonObject {
             put("type", "prompt")
             put("prompt", prompt)
             if (!workspace.isNullOrBlank()) put("workspace", workspace)
             if (!sessionId.isNullOrBlank()) put("session_id", sessionId)
+            if (!model.isNullOrBlank()) put("model", model)
+            if (!thinkingLevel.isNullOrBlank()) put("thinking_level", thinkingLevel)
         }
         return activeSocket?.send(payload.toString()) == true
     }
@@ -221,8 +287,11 @@ class BridgeClient {
         return activeSocket?.send(payload.toString()) == true
     }
 
-    fun sendListSessions(): Boolean {
-        val payload = buildJsonObject { put("type", "list_sessions") }
+    fun sendListSessions(workspace: String? = null): Boolean {
+        val payload = buildJsonObject {
+            put("type", "list_sessions")
+            if (!workspace.isNullOrBlank()) put("workspace", workspace)
+        }
         return activeSocket?.send(payload.toString()) == true
     }
 

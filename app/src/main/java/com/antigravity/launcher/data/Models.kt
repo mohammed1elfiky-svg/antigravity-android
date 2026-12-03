@@ -34,6 +34,8 @@ data class AppSettings(
     val serverPort: Int = 8765,
     val authToken: String = "",
     val selectedWorkspace: String = "",
+    val selectedModel: String = "",
+    val selectedThinkingLevel: String = "high",
     val defaultUrl: String = DEFAULT_ANTIGRAVITY_URL,
     val autoLaunchOnStart: Boolean = false,
     val slashCopyAndOpen: Boolean = true,
@@ -97,7 +99,11 @@ data class WorkspacesResponse(
 data class SessionSummaryDto(
     @SerialName("session_id") val sessionId: String,
     val workspace: String,
+    val title: String = "",
     val status: String,
+    @SerialName("agy_conversation_id") val agyConversationId: String? = null,
+    val model: String? = null,
+    @SerialName("thinking_level") val thinkingLevel: String? = null,
     @SerialName("created_at") val createdAt: Double = 0.0,
     @SerialName("updated_at") val updatedAt: Double = 0.0,
     @SerialName("last_exit_code") val lastExitCode: Int? = null,
@@ -106,7 +112,100 @@ data class SessionSummaryDto(
 
 @Serializable
 data class SessionsResponse(
+    val workspace: String? = null,
     val sessions: List<SessionSummaryDto> = emptyList()
+)
+
+@Serializable
+data class AgyModelDto(
+    val id: String,
+    val name: String,
+    @SerialName("family_id") val familyId: String = "",
+    val family: String = "",
+    @SerialName("thinking_level") val thinkingLevel: String? = null,
+    val provider: String = "gemini"
+)
+
+@Serializable
+data class AgyModelFamilyDto(
+    val id: String,
+    val name: String,
+    val provider: String = "gemini",
+    @SerialName("default_model_id") val defaultModelId: String = "",
+    @SerialName("thinking_levels") val thinkingLevels: List<String> = emptyList(),
+    val variants: Map<String, String> = emptyMap()
+)
+
+@Serializable
+data class ModelsResponse(
+    val models: List<AgyModelDto> = emptyList(),
+    val families: List<AgyModelFamilyDto> = emptyList(),
+    @SerialName("thinking_levels") val thinkingLevels: List<String> = listOf("low", "medium", "high", "xhigh", "max"),
+    @SerialName("default_model") val defaultModel: String? = null,
+    @SerialName("default_thinking_level") val defaultThinkingLevel: String = "high",
+    val source: String = "agy_cli",
+    val error: String? = null
+)
+
+@Serializable
+data class QuotaBucketDto(
+    val id: String? = null,
+    val name: String? = null,
+    val window: String? = null,
+    val description: String? = null,
+    @SerialName("remaining_fraction") val remainingFraction: Double = 1.0,
+    @SerialName("remaining_percent") val remainingPercent: Double = 100.0,
+    @SerialName("used_percent") val usedPercent: Double = 0.0,
+    @SerialName("reset_time") val resetTime: String? = null
+)
+
+@Serializable
+data class QuotaGroupDto(
+    val name: String = "",
+    val description: String = "",
+    @SerialName("five_hour") val fiveHour: QuotaBucketDto? = null,
+    val weekly: QuotaBucketDto? = null
+)
+
+@Serializable
+data class UsageSummaryDto(
+    @SerialName("group_name") val groupName: String? = null,
+    @SerialName("five_hour_remaining_percent") val fiveHourRemainingPercent: Double? = null,
+    @SerialName("five_hour_used_percent") val fiveHourUsedPercent: Double? = null,
+    @SerialName("five_hour_reset_time") val fiveHourResetTime: String? = null,
+    @SerialName("five_hour_description") val fiveHourDescription: String? = null,
+    @SerialName("weekly_remaining_percent") val weeklyRemainingPercent: Double? = null,
+    @SerialName("weekly_used_percent") val weeklyUsedPercent: Double? = null,
+    @SerialName("weekly_reset_time") val weeklyResetTime: String? = null,
+    @SerialName("weekly_description") val weeklyDescription: String? = null
+)
+
+@Serializable
+data class LocalWindowUsageDto(
+    val requests: Int = 0,
+    @SerialName("input_tokens") val inputTokens: Long = 0,
+    @SerialName("output_tokens") val outputTokens: Long = 0,
+    @SerialName("thinking_tokens") val thinkingTokens: Long = 0,
+    @SerialName("cache_read_tokens") val cacheReadTokens: Long = 0,
+    @SerialName("total_tokens") val totalTokens: Long = 0
+)
+
+@Serializable
+data class LocalTrackingDto(
+    @SerialName("five_hour_window") val fiveHourWindow: LocalWindowUsageDto = LocalWindowUsageDto(),
+    @SerialName("weekly_window") val weeklyWindow: LocalWindowUsageDto = LocalWindowUsageDto()
+)
+
+@Serializable
+data class UsageResponse(
+    val source: String = "local_tracking",
+    @SerialName("is_live_quota") val isLiveQuota: Boolean = false,
+    @SerialName("fetched_at") val fetchedAt: Double = 0.0,
+    val description: String = "",
+    val summary: UsageSummaryDto? = null,
+    val groups: List<QuotaGroupDto> = emptyList(),
+    @SerialName("local_tracking") val localTracking: LocalTrackingDto = LocalTrackingDto(),
+    val note: String = ""
 )
 
 @Serializable

@@ -26,27 +26,32 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddComment
+import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -69,14 +74,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.antigravity.launcher.data.AgyModelFamilyDto
 import com.antigravity.launcher.data.ChatMessage
 import com.antigravity.launcher.data.ChatRole
 import com.antigravity.launcher.data.ConnectionState
 import com.antigravity.launcher.data.DefaultData
+import com.antigravity.launcher.data.QuotaBucketDto
 import com.antigravity.launcher.data.SessionSummaryDto
+import com.antigravity.launcher.data.UsageResponse
 import com.antigravity.launcher.data.WorkspaceDto
 import com.antigravity.launcher.ui.MainUiState
 import com.antigravity.launcher.ui.theme.CosmicColors
+import kotlin.math.roundToInt
 
 @Composable
 fun ChatScreen(
@@ -86,6 +95,9 @@ fun ChatScreen(
     onSend: () -> Unit,
     onCancelTask: () -> Unit,
     onSelectWorkspace: (String) -> Unit,
+    onSelectModel: (String) -> Unit,
+    onSelectThinkingLevel: (String) -> Unit,
+    onRefreshUsage: () -> Unit,
     onNewSession: () -> Unit,
     onAttachSession: (String) -> Unit,
     onReconnect: () -> Unit,
@@ -94,10 +106,28 @@ fun ChatScreen(
 ) {
     val listState = rememberLazyListState()
     var showWorkspaceMenu by remember { mutableStateOf(false) }
+    var showModelMenu by remember { mutableStateOf(false) }
+    var showThinkingMenu by remember { mutableStateOf(false) }
     var showSessionsDialog by remember { mutableStateOf(false) }
+    var showUsageDialog by remember { mutableStateOf(false) }
 
     val isRunning = uiState.currentSessionStatus == "running"
     val isConnected = uiState.connectionState == ConnectionState.CONNECTED
+
+    val activeWorkspace = uiState.workspaces.firstOrNull { it.path == uiState.settings.selectedWorkspace }
+        ?: uiState.workspaces.firstOrNull()
+
+    val activeModelId = uiState.settings.selectedModel
+    val activeFamily = uiState.modelFamilies.firstOrNull { fam ->
+        fam.id == activeModelId || fam.variants.values.contains(activeModelId) || fam.defaultModelId == activeModelId
+    }
+    val activeModelLabel = activeFamily?.name
+        ?: uiState.models.firstOrNull { it.id == activeModelId }?.name
+        ?: activeModelId.ifBlank { "الموديل الافتراضي" }
+
+    val availableThinkingLevels = activeFamily?.thinkingLevels?.takeIf { it.isNotEmpty() }
+        ?: uiState.thinkingLevels.ifEmpty { listOf("low", "medium", "high", "xhigh", "max") }
+    val activeThinkingLevel = uiState.settings.selectedThinkingLevel.ifBlank { "high" }
 
     // Auto-scroll smoothly as streaming chunks arrive
     LaunchedEffect(uiState.messages.size, uiState.messages.lastOrNull()?.text?.length) {
@@ -107,7 +137,7 @@ fun ChatScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 1. Connection & Workspace Header Bar
+        // 1. Connection, Quota, Workspace, Model & Thinking Header Bar
         Surface(
             color = CosmicColors.Surface,
             tonalElevation = 2.dp,
@@ -138,8 +168,12 @@ fun ChatScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.History,
-                                contentDescription = "الجلسات النشطة",
-                                tint = if (uiState.sessions.isNotEmpty()) CosmicColors.Secondary else CosmicColors.TextSecondary.copy(alpha = 0.4f)
+                                contentDescription = "محادثات المشروع",
+                                tint = if (uiState.sessions.isNotEmpty()) {
+                                    CosmicColors.Secondary
+                                } else {
+                                    CosmicColors.TextSecondary.copy(alpha = 0.4f)
+                                }
                             )
                         }
                         IconButton(onClick = onNewSession) {
@@ -159,11 +193,18 @@ fun ChatScreen(
                     }
                 }
 
-                // Workspace Selector Row
-                if (uiState.workspaces.isNotEmpty()) {
-                    val activeWs = uiState.workspaces.firstOrNull { it.path == uiState.settings.selectedWorkspace }
-                        ?: uiState.workspaces.first()
+                // Compact Usage Quota Strip (5-Hour + Weekly)
+                if (uiState.settings.isServerConfigured && uiState.usage != null) {
+                    CompactUsageStrip(
+                        usage = uiState.usage,
+                        isLoading = uiState.usageLoading,
+                        onOpenDetails = { showUsageDialog = true },
+                        onRefresh = onRefreshUsage
+                    )
+                }
 
+                // Workspace Selector Row
+                if (uiState.workspaces.isNotEmpty() && activeWorkspace != null) {
                     Box {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
@@ -186,20 +227,20 @@ fun ChatScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
-                                    text = activeWs.name,
+                                    text = activeWorkspace.name,
                                     style = MaterialTheme.typography.labelLarge,
                                     color = CosmicColors.TextPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
-                                if (!activeWs.gitBranch.isNullOrBlank()) {
+                                if (!activeWorkspace.gitBranch.isNullOrBlank()) {
                                     Surface(
                                         shape = RoundedCornerShape(6.dp),
                                         color = CosmicColors.Primary.copy(alpha = 0.22f)
                                     ) {
                                         Text(
-                                            text = activeWs.gitBranch,
+                                            text = activeWorkspace.gitBranch,
                                             fontSize = 11.sp,
                                             fontFamily = FontFamily.Monospace,
                                             color = CosmicColors.Secondary,
@@ -207,14 +248,28 @@ fun ChatScreen(
                                         )
                                     }
                                 }
-                                if (uiState.currentSessionId != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = CosmicColors.SurfaceElevated
+                                ) {
                                     Text(
-                                        text = "#${uiState.currentSessionId.take(6)}",
+                                        text = if (uiState.currentSessionId != null) {
+                                            "#${uiState.currentSessionId.take(6)}"
+                                        } else {
+                                            "${uiState.sessions.size} محادثة"
+                                        },
                                         fontSize = 11.sp,
                                         fontFamily = FontFamily.Monospace,
-                                        color = CosmicColors.TextSecondary
+                                        color = CosmicColors.TextSecondary,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                     )
                                 }
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowDropDown,
+                                    contentDescription = null,
+                                    tint = CosmicColors.TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
                         }
 
@@ -243,6 +298,175 @@ fun ChatScreen(
                         }
                     }
                 }
+
+                // Model & Thinking Level Selector Row
+                if (uiState.settings.isServerConfigured) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // Model Picker
+                        Box(modifier = Modifier.weight(1f)) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = CosmicColors.SurfaceVariant,
+                                border = BorderStroke(1.dp, CosmicColors.Border),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { showModelMenu = true }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = CosmicColors.Tertiary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = activeModelLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = CosmicColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Rounded.ArrowDropDown,
+                                        contentDescription = null,
+                                        tint = CosmicColors.TextSecondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+
+                            DropdownMenu(
+                                expanded = showModelMenu,
+                                onDismissRequest = { showModelMenu = false }
+                            ) {
+                                if (uiState.modelFamilies.isNotEmpty()) {
+                                    uiState.modelFamilies.forEach { family: AgyModelFamilyDto ->
+                                        val selected = activeFamily?.id == family.id
+                                        DropdownMenuItem(
+                                            text = {
+                                                Column {
+                                                    Text(
+                                                        text = family.name,
+                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                        color = if (selected) CosmicColors.Secondary else CosmicColors.TextPrimary
+                                                    )
+                                                    val levelsText = if (family.variants.isNotEmpty()) {
+                                                        family.thinkingLevels.joinToString(" • ") { formatThinkingLabel(it) }
+                                                    } else {
+                                                        family.defaultModelId
+                                                    }
+                                                    Text(
+                                                        text = levelsText,
+                                                        fontSize = 11.sp,
+                                                        color = CosmicColors.TextSecondary
+                                                    )
+                                                }
+                                            },
+                                            onClick = {
+                                                showModelMenu = false
+                                                onSelectModel(family.id)
+                                            }
+                                        )
+                                    }
+                                } else if (uiState.models.isNotEmpty()) {
+                                    uiState.models.forEach { model ->
+                                        DropdownMenuItem(
+                                            text = { Text(model.name) },
+                                            onClick = {
+                                                showModelMenu = false
+                                                onSelectModel(model.id)
+                                            }
+                                        )
+                                    }
+                                } else {
+                                    DropdownMenuItem(
+                                        text = { Text("جارٍ تحميل الموديلات...") },
+                                        onClick = { showModelMenu = false }
+                                    )
+                                }
+                            }
+                        }
+
+                        // Thinking Level Picker
+                        Box {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = CosmicColors.Primary.copy(alpha = 0.16f),
+                                border = BorderStroke(1.dp, CosmicColors.Primary.copy(alpha = 0.5f)),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { showThinkingMenu = true }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Tune,
+                                        contentDescription = null,
+                                        tint = CosmicColors.PrimaryLight,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = formatThinkingLabel(activeThinkingLevel),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = CosmicColors.TextPrimary,
+                                        maxLines = 1
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Rounded.ArrowDropDown,
+                                        contentDescription = null,
+                                        tint = CosmicColors.TextSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+
+                            DropdownMenu(
+                                expanded = showThinkingMenu,
+                                onDismissRequest = { showThinkingMenu = false }
+                            ) {
+                                availableThinkingLevels.forEach { level ->
+                                    val selected = level.equals(activeThinkingLevel, ignoreCase = true)
+                                    DropdownMenuItem(
+                                        text = {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = formatThinkingLabel(level),
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                    color = if (selected) CosmicColors.Secondary else CosmicColors.TextPrimary
+                                                )
+                                                Text(
+                                                    text = thinkingLevelArabicHint(level),
+                                                    fontSize = 11.sp,
+                                                    color = CosmicColors.TextSecondary
+                                                )
+                                            }
+                                        },
+                                        onClick = {
+                                            showThinkingMenu = false
+                                            onSelectThinkingLevel(level)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -257,6 +481,7 @@ fun ChatScreen(
             } else if (uiState.messages.isEmpty()) {
                 EmptyChatPlaceholder(
                     isConnected = isConnected,
+                    workspaceName = activeWorkspace?.name,
                     connectionError = if (uiState.connectionState == ConnectionState.ERROR) uiState.connectionMessage else null,
                     agyAvailable = uiState.health?.agy?.available ?: true,
                     onReconnect = onReconnect,
@@ -392,14 +617,300 @@ fun ChatScreen(
 
     if (showSessionsDialog) {
         SessionsPickerDialog(
+            workspaceName = activeWorkspace?.name ?: "المشروع الحالي",
             sessions = uiState.sessions,
             currentSessionId = uiState.currentSessionId,
             onDismiss = { showSessionsDialog = false },
+            onNewSession = {
+                showSessionsDialog = false
+                onNewSession()
+            },
             onSelect = { sid ->
                 showSessionsDialog = false
                 onAttachSession(sid)
             }
         )
+    }
+
+    if (showUsageDialog && uiState.usage != null) {
+        UsageDetailsDialog(
+            usage = uiState.usage,
+            isLoading = uiState.usageLoading,
+            onRefresh = onRefreshUsage,
+            onDismiss = { showUsageDialog = false }
+        )
+    }
+}
+
+private fun formatThinkingLabel(level: String): String = when (level.lowercase()) {
+    "low" -> "Low"
+    "medium" -> "Medium"
+    "high" -> "High"
+    "xhigh" -> "XHigh"
+    "max" -> "Max"
+    else -> level
+}
+
+private fun thinkingLevelArabicHint(level: String): String = when (level.lowercase()) {
+    "low" -> "سريع وخفيف"
+    "medium" -> "متوازن"
+    "high" -> "تفكير عميق"
+    "xhigh" -> "عميق جداً"
+    "max" -> "أقصى تفكير"
+    else -> ""
+}
+
+private fun quotaColor(remainingPercent: Double): Color = when {
+    remainingPercent >= 50.0 -> CosmicColors.Success
+    remainingPercent >= 20.0 -> CosmicColors.Warning
+    else -> CosmicColors.Danger
+}
+
+@Composable
+private fun CompactUsageStrip(
+    usage: UsageResponse,
+    isLoading: Boolean,
+    onOpenDetails: () -> Unit,
+    onRefresh: () -> Unit
+) {
+    val summary = usage.summary
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = CosmicColors.Background.copy(alpha = 0.75f),
+        border = BorderStroke(1.dp, CosmicColors.Border.copy(alpha = 0.7f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { onOpenDetails() }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.DataUsage,
+                contentDescription = null,
+                tint = CosmicColors.Secondary,
+                modifier = Modifier.size(15.dp)
+            )
+
+            if (usage.isLiveQuota && summary != null) {
+                val fiveH = summary.fiveHourRemainingPercent ?: 100.0
+                val weekly = summary.weeklyRemainingPercent ?: 100.0
+
+                UsageMiniPill(
+                    label = "5س",
+                    percent = fiveH,
+                    modifier = Modifier.weight(1f)
+                )
+                UsageMiniPill(
+                    label = "أسبوعي",
+                    percent = weekly,
+                    modifier = Modifier.weight(1f)
+                )
+            } else {
+                val fiveReq = usage.localTracking.fiveHourWindow.requests
+                val weekReq = usage.localTracking.weeklyWindow.requests
+                Text(
+                    text = "تتبع محلي • 5س: $fiveReq طلب • أسبوعي: $weekReq طلب",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CosmicColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            if (isLoading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 1.8.dp,
+                    color = CosmicColors.Secondary
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = "تحديث الحصة",
+                    tint = CosmicColors.TextSecondary,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clickable { onRefresh() }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UsageMiniPill(
+    label: String,
+    percent: Double,
+    modifier: Modifier = Modifier
+) {
+    val color = quotaColor(percent)
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Text(
+            text = "$label:",
+            fontSize = 11.sp,
+            color = CosmicColors.TextSecondary
+        )
+        Text(
+            text = "${percent.roundToInt()}%",
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            color = color
+        )
+        LinearProgressIndicator(
+            progress = { (percent / 100.0).toFloat().coerceIn(0f, 1f) },
+            color = color,
+            trackColor = CosmicColors.SurfaceVariant,
+            modifier = Modifier
+                .weight(1f)
+                .height(5.dp)
+                .clip(RoundedCornerShape(3.dp))
+        )
+    }
+}
+
+@Composable
+private fun UsageDetailsDialog(
+    usage: UsageResponse,
+    isLoading: Boolean,
+    onRefresh: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CosmicColors.Surface,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("حصة الاستخدام (Quota)")
+                if (isLoading) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                }
+            }
+        },
+        text = {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (usage.isLiveQuota && usage.groups.isNotEmpty()) {
+                    items(usage.groups) { group ->
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = CosmicColors.SurfaceVariant),
+                            border = BorderStroke(1.dp, CosmicColors.Border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = group.name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = CosmicColors.Secondary
+                                )
+                                group.fiveHour?.let { bucket ->
+                                    QuotaBucketRow(title = "حد الـ 5 ساعات (متبقي)", bucket = bucket)
+                                }
+                                group.weekly?.let { bucket ->
+                                    QuotaBucketRow(title = "الحد الأسبوعي (متبقي)", bucket = bucket)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = CosmicColors.SurfaceVariant),
+                        border = BorderStroke(1.dp, CosmicColors.Border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "تتبع الجسر المحلي (الطلبات والتوكنز)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = CosmicColors.TextPrimary
+                            )
+                            val w5 = usage.localTracking.fiveHourWindow
+                            val ww = usage.localTracking.weeklyWindow
+                            Text(
+                                text = "آخر 5 ساعات: ${w5.requests} طلب • ${w5.totalTokens} توكن",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CosmicColors.TextSecondary
+                            )
+                            Text(
+                                text = "آخر 7 أيام: ${ww.requests} طلب • ${ww.totalTokens} توكن",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CosmicColors.TextSecondary
+                            )
+                            if (usage.note.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = usage.note,
+                                    fontSize = 11.sp,
+                                    color = CosmicColors.TextSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onRefresh) { Text("تحديث الآن") }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("إغلاق") }
+        }
+    )
+}
+
+@Composable
+private fun QuotaBucketRow(title: String, bucket: QuotaBucketDto) {
+    val color = quotaColor(bucket.remainingPercent)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(text = title, style = MaterialTheme.typography.bodySmall, color = CosmicColors.TextPrimary)
+            Text(
+                text = "${bucket.remainingPercent.roundToInt()}%",
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp,
+                color = color
+            )
+        }
+        LinearProgressIndicator(
+            progress = { bucket.remainingFraction.toFloat().coerceIn(0f, 1f) },
+            color = color,
+            trackColor = CosmicColors.Background,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(RoundedCornerShape(3.dp))
+        )
+        if (!bucket.resetTime.isNullOrBlank()) {
+            Text(
+                text = "التجديد: ${bucket.resetTime.replace("T", " ").removeSuffix("Z")} UTC",
+                fontSize = 11.sp,
+                color = CosmicColors.TextSecondary
+            )
+        }
     }
 }
 
@@ -593,6 +1104,7 @@ private fun UnconfiguredOnboarding(onOpenSettings: () -> Unit) {
 @Composable
 private fun EmptyChatPlaceholder(
     isConnected: Boolean,
+    workspaceName: String?,
     connectionError: String?,
     agyAvailable: Boolean,
     onReconnect: () -> Unit,
@@ -606,7 +1118,11 @@ private fun EmptyChatPlaceholder(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
-            text = if (isConnected) "جاهز لاستقبال أوامرك" else "تعذّر الاتصال بالسيرفر",
+            text = if (isConnected) {
+                if (!workspaceName.isNullOrBlank()) "جاهز في $workspaceName" else "جاهز لاستقبال أوامرك"
+            } else {
+                "تعذّر الاتصال بالسيرفر"
+            },
             style = MaterialTheme.typography.titleLarge,
             color = if (isConnected) CosmicColors.TextPrimary else CosmicColors.Warning
         )
@@ -615,7 +1131,7 @@ private fun EmptyChatPlaceholder(
             text = when {
                 !connectionError.isNullOrBlank() -> connectionError
                 !agyAvailable -> "السيرفر متصل، لكن أداة agy غير موجودة في PATH على السيرفر."
-                isConnected -> "اكتب طلبك بالأسفل أو اختر قالباً جاهزاً. المهام تستمر في الخلفية على السيرفر حتى لو أغلقت الجوال."
+                isConnected -> "اكتب طلبك بالأسفل أو اختر قالباً جاهزاً. كل مشروع يحتفظ بسجل محادثاته المستقل ومحادثات agy المستمرة."
                 else -> "تأكد أن تطبيق Tailscale مفعّل على جوالك وأن خدمة antigravity-bridge تعمل على السيرفر."
             },
             style = MaterialTheme.typography.bodyMedium,
@@ -637,61 +1153,102 @@ private fun EmptyChatPlaceholder(
 
 @Composable
 private fun SessionsPickerDialog(
+    workspaceName: String,
     sessions: List<SessionSummaryDto>,
     currentSessionId: String?,
     onDismiss: () -> Unit,
+    onNewSession: () -> Unit,
     onSelect: (String) -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = CosmicColors.Surface,
-        title = { Text("جلسات السيرفر (Background Sessions)") },
+        title = { Text("محادثات $workspaceName") },
         text = {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(sessions, key = { it.sessionId }) { session ->
-                    val isCurrent = session.sessionId == currentSessionId
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (isCurrent) CosmicColors.Primary.copy(alpha = 0.2f) else CosmicColors.SurfaceVariant
-                        ),
-                        border = BorderStroke(1.dp, if (isCurrent) CosmicColors.Primary else CosmicColors.Border),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onSelect(session.sessionId) }
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "تُعرض محادثات المشروع المختار فقط (${sessions.size})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CosmicColors.TextSecondary
+                )
+                HorizontalDivider(color = CosmicColors.Border)
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(sessions, key = { it.sessionId }) { session ->
+                        val isCurrent = session.sessionId == currentSessionId
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isCurrent) {
+                                    CosmicColors.Primary.copy(alpha = 0.2f)
+                                } else {
+                                    CosmicColors.SurfaceVariant
+                                }
+                            ),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isCurrent) CosmicColors.Primary else CosmicColors.Border
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelect(session.sessionId) }
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Text(
-                                    text = "#${session.sessionId}",
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    color = CosmicColors.Secondary
-                                )
-                                Text(
-                                    text = session.status,
-                                    fontSize = 12.sp,
-                                    color = when (session.status) {
-                                        "running" -> CosmicColors.Warning
-                                        "completed" -> CosmicColors.Success
-                                        "error" -> CosmicColors.Danger
-                                        else -> CosmicColors.TextSecondary
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = session.title.ifBlank { "#${session.sessionId}" },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = CosmicColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = session.status,
+                                        fontSize = 11.sp,
+                                        color = when (session.status) {
+                                            "running" -> CosmicColors.Warning
+                                            "completed" -> CosmicColors.Success
+                                            "error" -> CosmicColors.Danger
+                                            else -> CosmicColors.TextSecondary
+                                        }
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "#${session.sessionId}",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        color = CosmicColors.Secondary
+                                    )
+                                    if (!session.model.isNullOrBlank()) {
+                                        Text(
+                                            text = session.model,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            color = CosmicColors.TextSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
-                                )
+                                }
                             }
-                            Text(
-                                text = session.workspace,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = CosmicColors.TextSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
                         }
                     }
                 }
             }
+        },
+        dismissButton = {
+            TextButton(onClick = onNewSession) { Text("محادثة جديدة") }
         },
         confirmButton = {
             TextButton(onClick = onDismiss) { Text("إغلاق") }

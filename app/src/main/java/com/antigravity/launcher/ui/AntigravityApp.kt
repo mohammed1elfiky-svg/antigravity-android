@@ -168,7 +168,16 @@ fun AntigravityApp(
                         },
                         onSelectWorkspace = {
                             viewModel.selectWorkspace(it)
-                            showMessage("تم اختيار المشروع")
+                            showMessage("تم تبديل المشروع وتحميل آخر محادثاته")
+                        },
+                        onSelectModel = {
+                            viewModel.selectModel(it)
+                        },
+                        onSelectThinkingLevel = {
+                            viewModel.selectThinkingLevel(it)
+                        },
+                        onRefreshUsage = {
+                            viewModel.refreshUsage(force = true)
                         },
                         onNewSession = {
                             viewModel.startNewSession()
@@ -240,6 +249,7 @@ fun AntigravityApp(
                                 }
                             }
                         },
+                        onRefreshUsage = { viewModel.refreshUsage(force = true) },
                         onToggleKeepScreenOn = { viewModel.setKeepScreenOn(it) },
                         onOpenWebFallback = { url ->
                             val res = onLaunchWebFallback(url, uiState.settings.preferredBrowserPackage)

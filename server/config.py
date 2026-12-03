@@ -124,9 +124,13 @@ class Settings:
     agy_bin: str = "agy"
     agy_extra_args: list[str] = field(default_factory=list)
     use_pty: bool = True
+    stream_json: bool = True
     task_timeout_seconds: int = 0
     mcp_config_path: Path = field(
         default_factory=lambda: Path("~/.gemini/config/mcp_config.json").expanduser()
+    )
+    data_dir: Path = field(
+        default_factory=lambda: Path("~/.gemini/antigravity-bridge").expanduser()
     )
 
     @classmethod
@@ -178,9 +182,12 @@ class Settings:
         extra_args_raw = os.getenv("AGY_EXTRA_ARGS", "").strip()
         agy_extra_args = shlex.split(extra_args_raw) if extra_args_raw else []
         use_pty = _parse_bool(os.getenv("USE_PTY"), True)
+        stream_json = _parse_bool(os.getenv("AGY_STREAM_JSON"), True)
         task_timeout_seconds = max(0, int(os.getenv("TASK_TIMEOUT_SECONDS", "0")))
         mcp_path_raw = os.getenv("MCP_CONFIG_PATH", "~/.gemini/config/mcp_config.json").strip()
         mcp_config_path = Path(mcp_path_raw).expanduser()
+        data_dir_raw = os.getenv("BRIDGE_DATA_DIR", "~/.gemini/antigravity-bridge").strip()
+        data_dir = Path(data_dir_raw).expanduser()
 
         return cls(
             tailscale_host=host,
@@ -191,6 +198,8 @@ class Settings:
             agy_bin=agy_bin,
             agy_extra_args=agy_extra_args,
             use_pty=use_pty,
+            stream_json=stream_json,
             task_timeout_seconds=task_timeout_seconds,
             mcp_config_path=mcp_config_path,
+            data_dir=data_dir,
         )

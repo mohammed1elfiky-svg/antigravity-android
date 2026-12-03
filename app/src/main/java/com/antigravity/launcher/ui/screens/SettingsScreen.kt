@@ -21,15 +21,19 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -44,7 +48,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -55,11 +61,13 @@ import com.antigravity.launcher.data.ConnectionState
 import com.antigravity.launcher.data.DEFAULT_ANTIGRAVITY_URL
 import com.antigravity.launcher.ui.MainUiState
 import com.antigravity.launcher.ui.theme.CosmicColors
+import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(
     uiState: MainUiState,
     onSaveAndConnect: (host: String, port: String, token: String) -> Unit,
+    onRefreshUsage: () -> Unit,
     onToggleKeepScreenOn: (Boolean) -> Unit,
     onOpenWebFallback: (String) -> Unit,
     onExportBackup: () -> Unit,
@@ -210,7 +218,136 @@ fun SettingsScreen(
             }
         }
 
-        // 2. Display & Utility Options
+        // 2. Account Quota & Local Usage (5-Hour + Weekly)
+        if (uiState.settings.isServerConfigured) {
+            item {
+                SettingsSectionCard(title = "حصة الاستخدام (5 ساعات والأسبوعي)") {
+                    val usage = uiState.usage
+                    if (usage == null) {
+                        Text(
+                            text = "اضغط تحديث لجلب بيانات استهلاك الحصة من السيرفر.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CosmicColors.TextSecondary
+                        )
+                    } else {
+                        if (usage.isLiveQuota && usage.groups.isNotEmpty()) {
+                            usage.groups.forEach { group ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = CosmicColors.SurfaceVariant,
+                                    border = BorderStroke(1.dp, CosmicColors.Border),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.DataUsage,
+                                                contentDescription = null,
+                                                tint = CosmicColors.Secondary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = group.name,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = CosmicColors.TextPrimary
+                                            )
+                                        }
+                                        group.fiveHour?.let { b ->
+                                            val c = when {
+                                                b.remainingPercent >= 50.0 -> CosmicColors.Success
+                                                b.remainingPercent >= 20.0 -> CosmicColors.Warning
+                                                else -> CosmicColors.Danger
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text("حد الـ 5 ساعات (المتبقي)", style = MaterialTheme.typography.bodySmall)
+                                                Text(
+                                                    text = "${b.remainingPercent.roundToInt()}%",
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 12.sp,
+                                                    color = c
+                                                )
+                                            }
+                                            LinearProgressIndicator(
+                                                progress = { b.remainingFraction.toFloat().coerceIn(0f, 1f) },
+                                                color = c,
+                                                trackColor = CosmicColors.Background,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(6.dp)
+                                                    .clip(RoundedCornerShape(3.dp))
+                                            )
+                                        }
+                                        group.weekly?.let { b ->
+                                            val c = when {
+                                                b.remainingPercent >= 50.0 -> CosmicColors.Success
+                                                b.remainingPercent >= 20.0 -> CosmicColors.Warning
+                                                else -> CosmicColors.Danger
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text("الحد الأسبوعي (المتبقي)", style = MaterialTheme.typography.bodySmall)
+                                                Text(
+                                                    text = "${b.remainingPercent.roundToInt()}%",
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 12.sp,
+                                                    color = c
+                                                )
+                                            }
+                                            LinearProgressIndicator(
+                                                progress = { b.remainingFraction.toFloat().coerceIn(0f, 1f) },
+                                                color = c,
+                                                trackColor = CosmicColors.Background,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(6.dp)
+                                                    .clip(RoundedCornerShape(3.dp))
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        val w5 = usage.localTracking.fiveHourWindow
+                        val ww = usage.localTracking.weeklyWindow
+                        Text(
+                            text = "تتبع الجسر المحلي — 5 ساعات: ${w5.requests} طلب (${w5.totalTokens} توكن) • أسبوعي: ${ww.requests} طلب (${ww.totalTokens} توكن)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CosmicColors.TextSecondary
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onRefreshUsage,
+                        enabled = !uiState.usageLoading,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        if (uiState.usageLoading) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("تحديث بيانات الحصة")
+                    }
+                }
+            }
+        }
+
+        // 3. Display & Utility Options
         item {
             SettingsSectionCard(title = "خيارات التطبيق") {
                 Row(

@@ -4,6 +4,8 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.antigravity.launcher.browser.CustomTabLauncher
+import com.antigravity.launcher.data.AgyModelDto
+import com.antigravity.launcher.data.AgyModelFamilyDto
 import com.antigravity.launcher.data.AppRepository
 import com.antigravity.launcher.data.AppSettings
 import com.antigravity.launcher.data.BrowserOption
@@ -16,6 +18,7 @@ import com.antigravity.launcher.data.McpListResponse
 import com.antigravity.launcher.data.McpUpsertRequest
 import com.antigravity.launcher.data.PromptTemplate
 import com.antigravity.launcher.data.SessionSummaryDto
+import com.antigravity.launcher.data.UsageResponse
 import com.antigravity.launcher.data.WorkspaceDto
 import com.antigravity.launcher.network.BridgeClient
 import com.antigravity.launcher.network.BridgeFormatting
@@ -47,6 +50,13 @@ data class MainUiState(
     val currentSessionStatus: String = "idle",
     val messages: List<ChatMessage> = emptyList(),
     val composerDraft: String = "",
+    // Models & Thinking levels
+    val models: List<AgyModelDto> = emptyList(),
+    val modelFamilies: List<AgyModelFamilyDto> = emptyList(),
+    val thinkingLevels: List<String> = listOf("low", "medium", "high", "xhigh", "max"),
+    // Quota & Usage (5-hour + Weekly)
+    val usage: UsageResponse? = null,
+    val usageLoading: Boolean = false,
     // MCP state
     val mcpResponse: McpListResponse? = null,
     val mcpLoading: Boolean = false,
@@ -176,7 +186,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val health = healthResult.getOrThrow()
             _uiState.update { it.copy(health = health) }
 
-            // Fetch workspaces & MCP servers in parallel
+            // Fetch workspaces
             val wsRes = bridgeClient.getWorkspaces(settings.serverHost, settings.serverPort, settings.authToken)
             val workspaces = wsRes.getOrNull()?.workspaces.orEmpty()
             val selectedWs = settings.selectedWorkspace.takeIf { sel ->
@@ -187,15 +197,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 repository.updateSettings { it.copy(selectedWorkspace = selectedWs) }
             }
 
-            _uiState.update { it.copy(workspaces = workspaces) }
+            // Fetch workspace-scoped sessions only
+            val sessionsRes = bridgeClient.getSessions(
+                host = settings.serverHost,
+                port = settings.serverPort,
+                token = settings.authToken,
+                workspace = selectedWs.takeIf { it.isNotBlank() }
+            )
+            val wsSessions = sessionsRes.getOrNull()?.sessions.orEmpty()
+            val currentSid = _uiState.value.currentSessionId
+            val targetSessionId = when {
+                !currentSid.isNullOrBlank() && wsSessions.any { it.sessionId == currentSid } -> currentSid
+                else -> wsSessions.firstOrNull()?.sessionId
+            }
+
+            _uiState.update { state ->
+                state.copy(
+                    workspaces = workspaces,
+                    sessions = wsSessions,
+                    currentSessionId = targetSessionId,
+                    currentSessionStatus = if (targetSessionId == null) "idle" else state.currentSessionStatus,
+                    messages = if (targetSessionId == null) emptyList() else state.messages
+                )
+            }
+
+            // Fetch models, usage, and MCP servers asynchronously
+            refreshModels()
+            refreshUsage()
             refreshMcpServers()
 
-            // Open WebSocket stream
+            // Open WebSocket stream scoped to the selected workspace & latest session
             bridgeClient.connectWebSocket(
                 host = settings.serverHost,
                 port = settings.serverPort,
                 token = settings.authToken,
-                sessionId = _uiState.value.currentSessionId,
+                sessionId = targetSessionId,
+                workspace = selectedWs.takeIf { it.isNotBlank() },
                 onEvent = { event -> handleWsEvent(event) }
             )
 
@@ -206,6 +243,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             onResult?.invoke(true, "متصل بنجاح — $agySummary — ${workspaces.size} مجلدات")
         }
+    }
+
+    private fun filterSessionsForActiveWorkspace(raw: List<SessionSummaryDto>): List<SessionSummaryDto> {
+        val activeWs = _uiState.value.settings.selectedWorkspace
+        if (activeWs.isBlank()) return raw
+        return raw.filter { it.workspace == activeWs }
     }
 
     private fun handleWsEvent(event: BridgeWsEvent) {
@@ -249,11 +292,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun handleBridgeJsonMessage(obj: JsonObject) {
         val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: return
+        val activeWorkspace = _uiState.value.settings.selectedWorkspace.takeIf { it.isNotBlank() }
 
         when (type) {
             "connected" -> {
                 val sessionsArray = obj["sessions"] as? JsonArray
-                val parsedSessions = parseSessionsArray(sessionsArray)
+                val parsedSessions = filterSessionsForActiveWorkspace(parseSessionsArray(sessionsArray))
                 _uiState.update {
                     it.copy(
                         connectionState = ConnectionState.CONNECTED,
@@ -264,13 +308,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             "sessions" -> {
                 val sessionsArray = obj["sessions"] as? JsonArray
-                _uiState.update { it.copy(sessions = parseSessionsArray(sessionsArray)) }
+                val parsedSessions = filterSessionsForActiveWorkspace(parseSessionsArray(sessionsArray))
+                _uiState.update { it.copy(sessions = parsedSessions) }
             }
 
             "session_created" -> {
                 val sid = obj["session_id"]?.jsonPrimitive?.contentOrNull
                 _uiState.update { it.copy(currentSessionId = sid) }
-                bridgeClient.sendListSessions()
+                bridgeClient.sendListSessions(workspace = activeWorkspace)
             }
 
             "session_state" -> {
@@ -286,8 +331,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         messages = rebuiltMessages
                     )
                 }
-                if (!ws.isNullOrBlank()) {
-                    selectWorkspace(ws)
+                if (!ws.isNullOrBlank() && ws != _uiState.value.settings.selectedWorkspace) {
+                    viewModelScope.launch {
+                        repository.updateSettings { it.copy(selectedWorkspace = ws) }
+                    }
                 }
             }
 
@@ -347,7 +394,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         messages = state.messages + extra
                     )
                 }
-                bridgeClient.sendListSessions()
+                bridgeClient.sendListSessions(workspace = activeWorkspace)
+                refreshUsage(force = true)
             }
 
             "cancelled" -> {
@@ -360,7 +408,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     )
                 }
-                bridgeClient.sendListSessions()
+                bridgeClient.sendListSessions(workspace = activeWorkspace)
             }
 
             "error" -> {
@@ -423,7 +471,149 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return result
     }
 
-    // --- Chat Actions ---
+    // --- Models, Thinking Levels & Quota Usage ---
+
+    fun refreshModels(force: Boolean = false) {
+        val settings = _uiState.value.settings
+        if (!settings.isServerConfigured) return
+        viewModelScope.launch {
+            val res = bridgeClient.getModels(
+                host = settings.serverHost,
+                port = settings.serverPort,
+                token = settings.authToken,
+                refresh = force
+            )
+            res.onSuccess { catalog ->
+                _uiState.update { state ->
+                    state.copy(
+                        models = catalog.models,
+                        modelFamilies = catalog.families,
+                        thinkingLevels = catalog.thinkingLevels.ifEmpty { state.thinkingLevels }
+                    )
+                }
+                val currentModel = _uiState.value.settings.selectedModel
+                val hasCurrent = currentModel.isNotBlank() && (
+                    catalog.models.any { it.id == currentModel } ||
+                        catalog.families.any { it.id == currentModel }
+                    )
+                if (!hasCurrent) {
+                    val defaultModel = catalog.defaultModel ?: catalog.models.firstOrNull()?.id.orEmpty()
+                    if (defaultModel.isNotBlank()) {
+                        repository.updateSettings {
+                            it.copy(
+                                selectedModel = defaultModel,
+                                selectedThinkingLevel = it.selectedThinkingLevel.ifBlank {
+                                    catalog.defaultThinkingLevel
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun selectModel(modelOrFamilyId: String) {
+        val cleanId = modelOrFamilyId.trim()
+        if (cleanId.isBlank()) return
+
+        val state = _uiState.value
+        val currentLevel = state.settings.selectedThinkingLevel.ifBlank { "high" }
+        val family = state.modelFamilies.firstOrNull { fam ->
+            fam.id == cleanId || fam.variants.values.contains(cleanId) || fam.defaultModelId == cleanId
+        }
+
+        val resolvedLevel: String
+        val resolvedModel: String
+        if (family != null && family.variants.isNotEmpty()) {
+            if (family.variants.containsKey(currentLevel)) {
+                resolvedLevel = currentLevel
+                resolvedModel = family.variants.getValue(currentLevel)
+            } else {
+                val matchedEntry = family.variants.entries.firstOrNull { it.value == cleanId }
+                    ?: family.variants.entries.firstOrNull { it.key == "high" }
+                    ?: family.variants.entries.first()
+                resolvedLevel = matchedEntry.key
+                resolvedModel = matchedEntry.value
+            }
+        } else {
+            resolvedLevel = currentLevel
+            resolvedModel = family?.defaultModelId?.takeIf { it.isNotBlank() } ?: cleanId
+        }
+
+        _uiState.update {
+            it.copy(
+                settings = it.settings.copy(
+                    selectedModel = resolvedModel,
+                    selectedThinkingLevel = resolvedLevel
+                )
+            )
+        }
+        viewModelScope.launch {
+            repository.updateSettings {
+                it.copy(
+                    selectedModel = resolvedModel,
+                    selectedThinkingLevel = resolvedLevel
+                )
+            }
+            refreshUsage(force = false, modelOverride = resolvedModel)
+        }
+    }
+
+    fun selectThinkingLevel(level: String) {
+        val cleanLevel = level.trim().lowercase()
+        if (cleanLevel.isBlank()) return
+
+        val state = _uiState.value
+        val currentModel = state.settings.selectedModel
+        val family = state.modelFamilies.firstOrNull { fam ->
+            fam.id == currentModel || fam.variants.values.contains(currentModel) || fam.defaultModelId == currentModel
+        }
+        val nextModel = family?.variants?.get(cleanLevel) ?: currentModel
+
+        _uiState.update {
+            it.copy(
+                settings = it.settings.copy(
+                    selectedModel = nextModel,
+                    selectedThinkingLevel = cleanLevel
+                )
+            )
+        }
+        viewModelScope.launch {
+            repository.updateSettings {
+                it.copy(
+                    selectedModel = nextModel,
+                    selectedThinkingLevel = cleanLevel
+                )
+            }
+        }
+    }
+
+    fun refreshUsage(force: Boolean = false, modelOverride: String? = null) {
+        val settings = _uiState.value.settings
+        if (!settings.isServerConfigured) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(usageLoading = true) }
+            val activeModel = modelOverride ?: settings.selectedModel.takeIf { it.isNotBlank() }
+            val res = bridgeClient.getUsage(
+                host = settings.serverHost,
+                port = settings.serverPort,
+                token = settings.authToken,
+                refresh = force,
+                model = activeModel
+            )
+            res.fold(
+                onSuccess = { usage ->
+                    _uiState.update { it.copy(usage = usage, usageLoading = false) }
+                },
+                onFailure = {
+                    _uiState.update { it.copy(usageLoading = false) }
+                }
+            )
+        }
+    }
+
+    // --- Chat & Workspace-Scoped Session Actions ---
 
     fun updateComposerDraft(text: String) {
         _uiState.update { it.copy(composerDraft = text) }
@@ -438,8 +628,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectWorkspace(path: String) {
+        val cleanPath = path.trim()
+        if (cleanPath.isBlank()) return
+        val previous = _uiState.value.settings.selectedWorkspace
+
+        _uiState.update { state ->
+            state.copy(settings = state.settings.copy(selectedWorkspace = cleanPath))
+        }
         viewModelScope.launch {
-            repository.updateSettings { it.copy(selectedWorkspace = path) }
+            repository.updateSettings { it.copy(selectedWorkspace = cleanPath) }
+            if (cleanPath != previous) {
+                loadWorkspaceSessionsAndAutoAttach(cleanPath)
+            }
+        }
+    }
+
+    private suspend fun loadWorkspaceSessionsAndAutoAttach(workspacePath: String) {
+        val settings = _uiState.value.settings
+        if (!settings.isServerConfigured) {
+            startNewSession()
+            return
+        }
+
+        val res = bridgeClient.getSessions(
+            host = settings.serverHost,
+            port = settings.serverPort,
+            token = settings.authToken,
+            workspace = workspacePath
+        )
+        val wsSessions = res.getOrNull()?.sessions.orEmpty()
+        _uiState.update { it.copy(sessions = wsSessions) }
+
+        val latest = wsSessions.firstOrNull()
+        if (latest != null) {
+            if (_uiState.value.connectionState == ConnectionState.CONNECTED) {
+                bridgeClient.sendAttach(latest.sessionId)
+            } else {
+                _uiState.update {
+                    it.copy(
+                        currentSessionId = latest.sessionId,
+                        currentSessionStatus = latest.status
+                    )
+                }
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    currentSessionId = null,
+                    currentSessionStatus = "idle",
+                    messages = emptyList()
+                )
+            }
         }
     }
 
@@ -469,10 +708,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return false
         }
 
+        val settings = _uiState.value.settings
         val sent = bridgeClient.sendPrompt(
             prompt = text,
-            workspace = _uiState.value.settings.selectedWorkspace.takeIf { it.isNotBlank() },
-            sessionId = _uiState.value.currentSessionId
+            workspace = settings.selectedWorkspace.takeIf { it.isNotBlank() },
+            sessionId = _uiState.value.currentSessionId,
+            model = settings.selectedModel.takeIf { it.isNotBlank() },
+            thinkingLevel = settings.selectedThinkingLevel.takeIf { it.isNotBlank() }
         )
         if (sent) {
             _uiState.update { it.copy(composerDraft = "") }

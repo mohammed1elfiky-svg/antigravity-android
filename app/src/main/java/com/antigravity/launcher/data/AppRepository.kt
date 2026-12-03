@@ -29,6 +29,8 @@ class AppRepository(private val context: Context) {
         val SERVER_PORT = intPreferencesKey("server_port")
         val AUTH_TOKEN = stringPreferencesKey("auth_token")
         val SELECTED_WORKSPACE = stringPreferencesKey("selected_workspace")
+        val SELECTED_MODEL = stringPreferencesKey("selected_model")
+        val SELECTED_THINKING_LEVEL = stringPreferencesKey("selected_thinking_level")
         val DEFAULT_URL = stringPreferencesKey("default_url")
         val AUTO_LAUNCH = booleanPreferencesKey("auto_launch_on_start")
         val SLASH_COPY_AND_OPEN = booleanPreferencesKey("slash_copy_and_open")
@@ -44,6 +46,8 @@ class AppRepository(private val context: Context) {
             serverPort = prefs[Keys.SERVER_PORT] ?: 8765,
             authToken = prefs[Keys.AUTH_TOKEN] ?: "",
             selectedWorkspace = prefs[Keys.SELECTED_WORKSPACE] ?: "",
+            selectedModel = prefs[Keys.SELECTED_MODEL] ?: "",
+            selectedThinkingLevel = prefs[Keys.SELECTED_THINKING_LEVEL] ?: "high",
             defaultUrl = prefs[Keys.DEFAULT_URL] ?: DEFAULT_ANTIGRAVITY_URL,
             autoLaunchOnStart = prefs[Keys.AUTO_LAUNCH] ?: false,
             slashCopyAndOpen = prefs[Keys.SLASH_COPY_AND_OPEN] ?: true,
@@ -80,6 +84,8 @@ class AppRepository(private val context: Context) {
             prefs[Keys.SERVER_PORT] = updated.serverPort
             prefs[Keys.AUTH_TOKEN] = updated.authToken
             prefs[Keys.SELECTED_WORKSPACE] = updated.selectedWorkspace
+            prefs[Keys.SELECTED_MODEL] = updated.selectedModel
+            prefs[Keys.SELECTED_THINKING_LEVEL] = updated.selectedThinkingLevel
             prefs[Keys.DEFAULT_URL] = updated.defaultUrl
             prefs[Keys.AUTO_LAUNCH] = updated.autoLaunchOnStart
             prefs[Keys.SLASH_COPY_AND_OPEN] = updated.slashCopyAndOpen
