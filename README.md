@@ -51,7 +51,10 @@ chmod +x install.sh
 | :--- | :--- |
 | `GET /api/health` | التحقق من حالة الخادم ووجود أداة `agy` وإصدارها وعدد المهام النشطة |
 | `GET /api/workspaces` | إرجاع قائمة مجلدات المشاريع المسموح بها من `ALLOWED_WORKSPACES` |
-| `WS /ws/chat` | بث لحظي لردود `agy` مع دعم إنشاء الجلسات، إعادة الربط (`attach`)، وإلغاء المهمة (`cancel`) |
+| `GET /api/models` | جلب جميع الموديلات المتاحة في `agy models` وعائلاتها ومستويات التفكير (`low`..`max`) |
+| `GET /api/usage` | عرض استهلاك الحصة الحقيقي (5 ساعات والأسبوعي) من `agy usage` + تتبع محلي احتياطي |
+| `GET /api/sessions?workspace=...` | جلب جلسات مشروع محدد فقط (عزل كامل حسب المشروع) |
+| `WS /ws/chat` | بث لحظي عبر `stream-json` واستكمال الجلسة الأصلية (`--conversation`) + تمرير الموديل ومستوى التفكير + الإلغاء |
 | `GET /api/mcp` | عرض خوادم MCP الحالية في `~/.gemini/config/mcp_config.json` والقوالب الجاهزة |
 | `POST /api/mcp` | إضافة أو تعديل خادم MCP (بما في ذلك قالب `github` الجاهز) مع نسخة احتياطية `.bak` تلقائياً |
 | `DELETE /api/mcp/{name}` | حذف خادم MCP مع نسخة احتياطية `.bak` تلقائياً |
@@ -60,8 +63,8 @@ chmod +x install.sh
 
 ## 2. تطبيق الأندرويد (التحميل والبناء)
 
-### التحميل المباشر (APK — الإصدار v2.0.0 Native)
-- **[تحميل Antigravity-Mobile-v2.0.0.apk](https://github.com/mohammed1elfiky-svg/antigravity-android/raw/main/releases/Antigravity-Mobile-v2.0.0.apk)**
+### التحميل المباشر (APK — الإصدار v2.1.0 Native)
+- **[تحميل Antigravity-Mobile-v2.1.0.apk](https://github.com/mohammed1elfiky-svg/antigravity-android/raw/main/releases/Antigravity-Mobile-v2.1.0.apk)**
 
 1. افتح رابط التحميل من متصفح جوالك الأندرويد.
 2. ثبّت الملف ووافق على التثبيت من مصادر غير معروفة عند الطلب.
