@@ -644,7 +644,7 @@ fun ChatScreen(
                 }
 
                 // Floating Jump-to-Bottom button when user scrolls up to read history
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = !isNearBottom && uiState.messages.isNotEmpty(),
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
