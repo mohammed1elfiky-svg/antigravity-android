@@ -13,8 +13,8 @@ android {
         applicationId = "com.antigravity.launcher"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 3
+        versionName = "2.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -41,7 +41,8 @@ android {
             }
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -87,6 +88,9 @@ dependencies {
 
     // Networking (REST + WebSocket for Tailscale Server Bridge)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // Google Code Scanner (lightweight QR pairing without requiring CAMERA permission)
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 
     // Chrome Custom Tabs (optional web fallback)
     implementation("androidx.browser:browser:1.8.0")

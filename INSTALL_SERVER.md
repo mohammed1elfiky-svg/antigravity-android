@@ -46,21 +46,22 @@ chmod +x install.sh
 
 ### ماذا يفعل سكربت `install.sh` تلقائياً؟
 1. يكتشف عنوان **Tailscale IPv4** تلقائياً عبر `tailscale ip -4` ويرفض التشغيل على `0.0.0.0` نهائياً.
-2. يتحقق من خلو المنفذ الافتراضي **`8765`** من أي تعارض مع تطبيقات أخرى على السيرفر، وإذا كان مشغولاً يختار أول منفذ متاح تلقائياً.
-3. ينشئ بيئة بايثون معزولة (`server/.venv`) ويثبّت جميع المكتبات (`FastAPI`, `Uvicorn`, `WebSockets`).
-4. يولّد مفتاح أمان عشوائي قوي (`AUTH_TOKEN`) ويحفظ الإعدادات في `server/.env` بصلاحيات مقيدة (`chmod 600`).
+2. يحافظ على نفس المنفذ عند إعادة تشغيل السكربت للتحديث أو تدوير التوكن، ويتحقق من خلو المنفذ `8765` من أي تعارض مع خدمات أخرى عند التثبيت الأول.
+3. ينشئ بيئة بايثون معزولة (`server/.venv`) ويثبّت جميع المكتبات (`FastAPI`, `Uvicorn`, `WebSockets`, `segno`).
+4. يولّد مفتاح أمان عشوائي قوي (`AUTH_TOKEN`) ويحفظ الإعدادات في `server/.env` بصلاحيات مقيدة (`chmod 600`) شاملة `AGY_STREAM_JSON=true` و `BRIDGE_DATA_DIR`.
 5. ينشئ ويشغّل خدمة `systemd` باسم **`antigravity-bridge.service`** لتعمل تلقائياً في الخلفية وعند إعادة تشغيل السيرفر.
-6. يتحقق من جاهزية الخادم عبر `/api/health` ويطبع لك بيانات الربط جاهزة لإدخالها في تطبيق الأندرويد:
-   - `Tailscale Host` (مثال: `100.x.x.x`)
-   - `Port` (الافتراضي: `8765`)
-   - `Auth Token`
+6. يتحقق من جاهزية الخادم عبر `/api/health` ويطبع **رمز QR Code** ورابط `antigravity://connect?...` جاهزين للمسح المباشر من تطبيق الأندرويد.
 
 ### خيارات إضافية لسكربت التثبيت
+- عرض رمز QR وبيانات الربط مجدداً بدون إعادة تثبيت:
+  ```bash
+  ./install.sh --show-qr
+  ```
 - تحديد مجلدات المشاريع مسبقاً (مفصولة بفواصل) بدون أسئلة تفاعلية:
   ```bash
   ALLOWED_WORKSPACES="/home/ubuntu/projects,/srv/apps" PORT=8765 ./install.sh
   ```
-- تدوير (تغيير) مفتاح `AUTH_TOKEN`:
+- تدوير (تغيير) مفتاح `AUTH_TOKEN` مع إعادة تشغيل الخدمة على نفس المنفذ:
   ```bash
   ./install.sh --rotate-token
   ```
@@ -79,7 +80,10 @@ chmod +x install.sh
 | `AUTH_TOKEN` | مفتاح الحماية (`Authorization: Bearer <AUTH_TOKEN>`) | عشوائي 48 حرفاً |
 | `ALLOWED_WORKSPACES` | مجلدات المشاريع المسموح للتطبيق الوصول إليها (مفصولة بـ `,`) | `$HOME/projects` |
 | `AGY_BIN` | مسار أداة `agy` | `agy` |
-| `USE_PTY` | استخدام PTY لضمان تدفق المخرجات لحظياً بدون تأخير | `true` |
+| `AGY_EXTRA_ARGS` | معاملات إضافية تمرر إلى `agy` من طرف السيرفر فقط | فارغ |
+| `AGY_STREAM_JSON` | استخدام `--output-format stream-json` لاستمرارية المحادثة وبث نشاط الأدوات وتتبع التوكنز | `true` |
+| `USE_PTY` | استخدام PTY عند تعطيل `AGY_STREAM_JSON` | `true` |
+| `BRIDGE_DATA_DIR` | مجلد حفظ الجلسات وسجل الاستهلاك المحلي | `~/.gemini/antigravity-bridge` |
 | `TASK_TIMEOUT_SECONDS` | حد أقصى لزمن المهمة بالثواني (`0` = غير محدود) | `0` |
 | `MCP_CONFIG_PATH` | مسار ملف إعدادات MCP | `~/.gemini/config/mcp_config.json` |
 
@@ -116,10 +120,19 @@ curl -H "Authorization: Bearer <AUTH_TOKEN>" \
 
 ---
 
-## 5. إدارة خوادم MCP (مع قالب GitHub الجاهز)
-يدير الخادم الملف `~/.gemini/config/mcp_config.json` ويأخذ **نسخة احتياطية تلقائية (`mcp_config.json.bak`)** قبل كل إضافة أو تعديل أو حذف:
+## 5. إدارة الجلسات وخوادم MCP عبر API
 
-- **عرض الخوادم والقوالب الجاهزة:**
+- **إعادة تسمية أو حذف جلسة:**
+  ```bash
+  curl -X PATCH http://<TAILSCALE_IP>:8765/api/sessions/<SESSION_ID> \
+    -H "Authorization: Bearer <AUTH_TOKEN>" \
+    -H "Content-Type: application/json" \
+    -d '{"title": "عنوان المحادثة الجديد"}'
+
+  curl -X DELETE http://<TAILSCALE_IP>:8765/api/sessions/<SESSION_ID> \
+    -H "Authorization: Bearer <AUTH_TOKEN>"
+  ```
+- **عرض خوادم MCP (مع إخفاء القيم السرية تلقائياً):**
   ```bash
   curl -H "Authorization: Bearer <AUTH_TOKEN>" http://<TAILSCALE_IP>:8765/api/mcp
   ```
@@ -129,6 +142,13 @@ curl -H "Authorization: Bearer <AUTH_TOKEN>" \
     -H "Authorization: Bearer <AUTH_TOKEN>" \
     -H "Content-Type: application/json" \
     -d '{"template": "github", "github_token": "ghp_YOUR_TOKEN"}'
+  ```
+- **تفعيل أو تعطيل خادم MCP مع الحفاظ على أسراره:**
+  ```bash
+  curl -X PATCH http://<TAILSCALE_IP>:8765/api/mcp/github \
+    -H "Authorization: Bearer <AUTH_TOKEN>" \
+    -H "Content-Type: application/json" \
+    -d '{"disabled": true}'
   ```
 - **حذف خادم MCP:**
   ```bash

@@ -1,34 +1,45 @@
 package com.antigravity.launcher.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.antigravity.launcher.browser.CustomTabLauncher
 import com.antigravity.launcher.data.AgyModelDto
 import com.antigravity.launcher.data.AgyModelFamilyDto
 import com.antigravity.launcher.data.AppRepository
 import com.antigravity.launcher.data.AppSettings
-import com.antigravity.launcher.data.BrowserOption
+import com.antigravity.launcher.data.AttachmentHelper
 import com.antigravity.launcher.data.ChatMessage
 import com.antigravity.launcher.data.ChatRole
 import com.antigravity.launcher.data.ConnectionState
 import com.antigravity.launcher.data.DefaultData
 import com.antigravity.launcher.data.HealthResponse
+import com.antigravity.launcher.data.LiveActivityItem
 import com.antigravity.launcher.data.McpListResponse
+import com.antigravity.launcher.data.McpPatchRequest
 import com.antigravity.launcher.data.McpUpsertRequest
+import com.antigravity.launcher.data.PendingAttachment
 import com.antigravity.launcher.data.PromptTemplate
 import com.antigravity.launcher.data.SessionSummaryDto
+import com.antigravity.launcher.data.SkillPatchRequest
+import com.antigravity.launcher.data.SkillUpsertRequest
+import com.antigravity.launcher.data.SkillsListResponse
+import com.antigravity.launcher.data.UploadFileRequest
+import com.antigravity.launcher.data.UrlUtils
 import com.antigravity.launcher.data.UsageResponse
 import com.antigravity.launcher.data.WorkspaceDto
+import java.util.UUID
 import com.antigravity.launcher.network.BridgeClient
 import com.antigravity.launcher.network.BridgeFormatting
 import com.antigravity.launcher.network.BridgeWsEvent
+import com.antigravity.launcher.notifications.TaskNotifier
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -39,7 +50,6 @@ data class MainUiState(
     val isLoaded: Boolean = false,
     val settings: AppSettings = AppSettings(),
     val prompts: List<PromptTemplate> = DefaultData.defaultPrompts,
-    val browsers: List<BrowserOption> = emptyList(),
     // Live Bridge state
     val connectionState: ConnectionState = ConnectionState.UNCONFIGURED,
     val connectionMessage: String? = null,
@@ -48,7 +58,14 @@ data class MainUiState(
     val sessions: List<SessionSummaryDto> = emptyList(),
     val currentSessionId: String? = null,
     val currentSessionStatus: String = "idle",
+    val currentSessionInputTokens: Int = 0,
+    val currentSessionTurnCount: Int = 0,
     val messages: List<ChatMessage> = emptyList(),
+    val liveActivities: List<LiveActivityItem> = emptyList(),
+    val pendingAttachments: List<PendingAttachment> = emptyList(),
+    val isUploadingAttachments: Boolean = false,
+    val isCompactingSession: Boolean = false,
+    val handoffPending: Boolean = false,
     val composerDraft: String = "",
     // Models & Thinking levels
     val models: List<AgyModelDto> = emptyList(),
@@ -60,23 +77,31 @@ data class MainUiState(
     // MCP state
     val mcpResponse: McpListResponse? = null,
     val mcpLoading: Boolean = false,
-    val mcpError: String? = null
+    val mcpError: String? = null,
+    // Skills state
+    val skillsResponse: SkillsListResponse? = null,
+    val skillsLoading: Boolean = false,
+    val skillsError: String? = null,
+    // One-shot banner/toast from external intents (deep links / share)
+    val pendingNotice: String? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = AppRepository(application.applicationContext)
-    private val browserDiscoverer = CustomTabLauncher(application.applicationContext)
     private val bridgeClient = BridgeClient()
-    private val json = Json { ignoreUnknownKeys = true }
+    private val taskNotifier = TaskNotifier(application.applicationContext)
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     private var hasAutoConnectedOnce = false
+    private var isAppInForeground = true
+    private var reconnectJob: Job? = null
+    private var reconnectAttempt = 0
+    private var awaitingNewSessionFromPrompt = false
 
     init {
-        refreshBrowsers()
         observeRepository()
     }
 
@@ -110,11 +135,88 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshBrowsers() {
-        _uiState.update { it.copy(browsers = browserDiscoverer.discoverCustomTabBrowsers()) }
+    fun onAppForegroundChanged(inForeground: Boolean) {
+        isAppInForeground = inForeground
+        if (inForeground) {
+            val state = _uiState.value
+            if (state.settings.isServerConfigured &&
+                state.connectionState != ConnectionState.CONNECTED &&
+                state.connectionState != ConnectionState.CONNECTING
+            ) {
+                reconnectAttempt = 0
+                connectAndSync(silent = true)
+            }
+        }
     }
 
-    // --- Bridge Connection & Sync ---
+    fun consumePendingNotice() {
+        _uiState.update { it.copy(pendingNotice = null) }
+    }
+
+    fun handleIncomingSharedText(sharedText: String) {
+        val trimmed = sharedText.trim()
+        if (trimmed.isEmpty()) return
+        _uiState.update { state ->
+            val nextDraft = if (state.composerDraft.isBlank()) trimmed else "${state.composerDraft}\n$trimmed"
+            state.copy(
+                composerDraft = nextDraft,
+                pendingNotice = "تم استلام النص المشترك في مربع المحادثة"
+            )
+        }
+    }
+
+    fun applyPairingPayload(rawPayload: String, onResult: ((Boolean, String) -> Unit)? = null) {
+        val parsed = UrlUtils.parsePairingPayload(rawPayload)
+        if (parsed == null) {
+            val msg = "تعذّر قراءة بيانات الربط — تأكد من مسح رمز QR أو لصق رابط antigravity://connect الصحيح"
+            if (onResult != null) onResult(false, msg) else _uiState.update { it.copy(pendingNotice = msg) }
+            return
+        }
+        saveServerConfigAndConnect(
+            rawHost = parsed.host,
+            rawPort = parsed.port.toString(),
+            rawToken = parsed.token
+        ) { ok, msg ->
+            if (onResult != null) {
+                onResult(ok, msg)
+            } else {
+                _uiState.update { it.copy(pendingNotice = msg) }
+            }
+        }
+    }
+
+    // --- Bridge Connection, Auto-Reconnect & Sync ---
+
+    private fun cancelScheduledReconnect() {
+        reconnectJob?.cancel()
+        reconnectJob = null
+    }
+
+    private fun scheduleAutoReconnect() {
+        val settings = _uiState.value.settings
+        if (!settings.isServerConfigured) return
+        if (reconnectJob?.isActive == true) return
+
+        val backoffSeconds = when (reconnectAttempt) {
+            0 -> 2L
+            1 -> 4L
+            2 -> 8L
+            3 -> 16L
+            else -> 30L
+        }
+        reconnectAttempt = (reconnectAttempt + 1).coerceAtMost(5)
+
+        reconnectJob = viewModelScope.launch {
+            delay(backoffSeconds * 1000L)
+            val current = _uiState.value
+            if (current.settings.isServerConfigured &&
+                current.connectionState != ConnectionState.CONNECTED &&
+                current.connectionState != ConnectionState.CONNECTING
+            ) {
+                connectAndSync(silent = true)
+            }
+        }
+    }
 
     fun saveServerConfigAndConnect(
         rawHost: String,
@@ -143,6 +245,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        cancelScheduledReconnect()
+        reconnectAttempt = 0
         viewModelScope.launch {
             repository.updateSettings {
                 it.copy(serverHost = cleanHost, serverPort = parsedPort, authToken = cleanToken)
@@ -151,7 +255,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun connectAndSync(onResult: ((Boolean, String) -> Unit)? = null) {
+    fun connectAndSync(
+        silent: Boolean = false,
+        onResult: ((Boolean, String) -> Unit)? = null
+    ) {
+        cancelScheduledReconnect()
         val settings = _uiState.value.settings
         if (!settings.isServerConfigured) {
             _uiState.update {
@@ -165,19 +273,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         _uiState.update {
-            it.copy(connectionState = ConnectionState.CONNECTING, connectionMessage = "جارٍ الاتصال بالسيرفر...")
+            it.copy(
+                connectionState = ConnectionState.CONNECTING,
+                connectionMessage = if (silent) "جارٍ إعادة الاتصال تلقائياً..." else "جارٍ الاتصال بالسيرفر..."
+            )
         }
 
         viewModelScope.launch {
             val healthResult = bridgeClient.getHealth(settings.serverHost, settings.serverPort, settings.authToken)
             if (healthResult.isFailure) {
                 val err = healthResult.exceptionOrNull()?.localizedMessage ?: "تعذّر الوصول للسيرفر"
+                val isAuthErr = err.contains("401")
                 _uiState.update {
                     it.copy(
                         connectionState = ConnectionState.ERROR,
                         connectionMessage = err,
                         health = null
                     )
+                }
+                if (!isAuthErr) {
+                    scheduleAutoReconnect()
                 }
                 onResult?.invoke(false, err)
                 return@launch
@@ -186,7 +301,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val health = healthResult.getOrThrow()
             _uiState.update { it.copy(health = health) }
 
-            // Fetch workspaces
             val wsRes = bridgeClient.getWorkspaces(settings.serverHost, settings.serverPort, settings.authToken)
             val workspaces = wsRes.getOrNull()?.workspaces.orEmpty()
             val selectedWs = settings.selectedWorkspace.takeIf { sel ->
@@ -197,7 +311,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 repository.updateSettings { it.copy(selectedWorkspace = selectedWs) }
             }
 
-            // Fetch workspace-scoped sessions only
             val sessionsRes = bridgeClient.getSessions(
                 host = settings.serverHost,
                 port = settings.serverPort,
@@ -217,16 +330,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     sessions = wsSessions,
                     currentSessionId = targetSessionId,
                     currentSessionStatus = if (targetSessionId == null) "idle" else state.currentSessionStatus,
-                    messages = if (targetSessionId == null) emptyList() else state.messages
+                    messages = if (targetSessionId == null) emptyList() else state.messages,
+                    liveActivities = if (targetSessionId == null) emptyList() else state.liveActivities
                 )
             }
 
-            // Fetch models, usage, and MCP servers asynchronously
             refreshModels()
             refreshUsage()
             refreshMcpServers()
+            refreshSkills()
 
-            // Open WebSocket stream scoped to the selected workspace & latest session
             bridgeClient.connectWebSocket(
                 host = settings.serverHost,
                 port = settings.serverPort,
@@ -251,10 +364,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return raw.filter { it.workspace == activeWs }
     }
 
+    private fun matchesActiveSession(eventSessionId: String?): Boolean {
+        val currentSid = _uiState.value.currentSessionId
+        if (eventSessionId.isNullOrBlank()) return currentSid != null
+        return currentSid != null && currentSid == eventSessionId
+    }
+
     private fun handleWsEvent(event: BridgeWsEvent) {
         viewModelScope.launch {
             when (event) {
                 is BridgeWsEvent.Opened -> {
+                    cancelScheduledReconnect()
+                    reconnectAttempt = 0
                     _uiState.update {
                         it.copy(
                             connectionState = ConnectionState.CONNECTED,
@@ -264,15 +385,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 is BridgeWsEvent.Closed -> {
+                    val isAuthErr = event.code == 4401
                     _uiState.update {
                         it.copy(
-                            connectionState = ConnectionState.DISCONNECTED,
-                            connectionMessage = if (event.code == 4401) {
+                            connectionState = if (isAuthErr) ConnectionState.ERROR else ConnectionState.DISCONNECTED,
+                            connectionMessage = if (isAuthErr) {
                                 "تم رفض الاتصال: AUTH_TOKEN غير صحيح"
                             } else {
-                                "انقطع الاتصال (المهام الجارية تستمر في السيرفر)"
+                                "انقطع الاتصال — جارٍ إعادة المحاولة تلقائياً..."
                             }
                         )
+                    }
+                    if (!isAuthErr && event.code != 1000) {
+                        scheduleAutoReconnect()
                     }
                 }
 
@@ -283,6 +408,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             connectionMessage = event.message
                         )
                     }
+                    if (!event.isAuthError) {
+                        scheduleAutoReconnect()
+                    }
                 }
 
                 is BridgeWsEvent.Message -> handleBridgeJsonMessage(event.payload)
@@ -292,12 +420,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun handleBridgeJsonMessage(obj: JsonObject) {
         val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: return
+        val eventSid = obj["session_id"]?.jsonPrimitive?.contentOrNull
         val activeWorkspace = _uiState.value.settings.selectedWorkspace.takeIf { it.isNotBlank() }
 
         when (type) {
             "connected" -> {
                 val sessionsArray = obj["sessions"] as? JsonArray
-                val parsedSessions = filterSessionsForActiveWorkspace(parseSessionsArray(sessionsArray))
+                val parsedSessions = filterSessionsForActiveWorkspace(WsEventParser.parseSessionsArray(sessionsArray))
                 _uiState.update {
                     it.copy(
                         connectionState = ConnectionState.CONNECTED,
@@ -308,27 +437,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             "sessions" -> {
                 val sessionsArray = obj["sessions"] as? JsonArray
-                val parsedSessions = filterSessionsForActiveWorkspace(parseSessionsArray(sessionsArray))
+                val parsedSessions = filterSessionsForActiveWorkspace(WsEventParser.parseSessionsArray(sessionsArray))
                 _uiState.update { it.copy(sessions = parsedSessions) }
             }
 
+            "detached" -> {
+                // Server confirmed clean detach from previous session
+            }
+
             "session_created" -> {
-                val sid = obj["session_id"]?.jsonPrimitive?.contentOrNull
-                _uiState.update { it.copy(currentSessionId = sid) }
+                val sid = eventSid ?: return
+                awaitingNewSessionFromPrompt = false
+                _uiState.update {
+                    it.copy(
+                        currentSessionId = sid,
+                        liveActivities = emptyList()
+                    )
+                }
                 bridgeClient.sendListSessions(workspace = activeWorkspace)
             }
 
             "session_state" -> {
-                val sid = obj["session_id"]?.jsonPrimitive?.contentOrNull
+                val sid = eventSid
                 val status = obj["status"]?.jsonPrimitive?.contentOrNull ?: "idle"
                 val ws = obj["workspace"]?.jsonPrimitive?.contentOrNull
+                val lastInTokens = obj["last_input_tokens"]?.jsonPrimitive?.intOrNull ?: 0
+                val turns = obj["turn_count"]?.jsonPrimitive?.intOrNull ?: 0
                 val historyArr = obj["history"] as? JsonArray
-                val rebuiltMessages = rebuildMessagesFromHistory(historyArr)
+                val rebuilt = WsEventParser.rebuildHistory(historyArr)
                 _uiState.update {
                     it.copy(
                         currentSessionId = sid,
                         currentSessionStatus = status,
-                        messages = rebuiltMessages
+                        currentSessionInputTokens = lastInTokens,
+                        currentSessionTurnCount = turns,
+                        messages = rebuilt.messages,
+                        liveActivities = rebuilt.activities
                     )
                 }
                 if (!ws.isNullOrBlank() && ws != _uiState.value.settings.selectedWorkspace) {
@@ -339,45 +483,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             "user_message" -> {
+                if (!matchesActiveSession(eventSid) && !awaitingNewSessionFromPrompt) return
                 val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 if (text.isNotBlank()) {
                     _uiState.update { state ->
                         val lastIsSame = state.messages.lastOrNull()?.let {
                             it.role == ChatRole.USER && it.text == text
                         } == true
-                        if (lastIsSame) state else state.copy(
-                            messages = state.messages + ChatMessage(role = ChatRole.USER, text = text)
+                        state.copy(
+                            liveActivities = emptyList(),
+                            messages = if (lastIsSame) state.messages else state.messages + ChatMessage(
+                                role = ChatRole.USER,
+                                text = text
+                            )
                         )
                     }
                 }
             }
 
             "status" -> {
+                if (!matchesActiveSession(eventSid)) return
                 val status = obj["status"]?.jsonPrimitive?.contentOrNull ?: "idle"
                 _uiState.update { it.copy(currentSessionStatus = status) }
             }
 
+            "activity" -> {
+                if (!matchesActiveSession(eventSid)) return
+                val item = WsEventParser.parseActivity(obj) ?: return
+                _uiState.update { state ->
+                    state.copy(
+                        liveActivities = WsEventParser.appendActivity(state.liveActivities, item),
+                        currentSessionStatus = "running"
+                    )
+                }
+            }
+
             "chunk" -> {
+                if (!matchesActiveSession(eventSid)) return
                 val rawText = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val cleanText = BridgeFormatting.stripAnsi(rawText)
-                if (cleanText.isNotEmpty()) {
-                    _uiState.update { state ->
-                        val msgs = state.messages.toMutableList()
-                        val last = msgs.lastOrNull()
-                        if (last != null && last.role == ChatRole.AGENT && !last.isError) {
-                            msgs[msgs.lastIndex] = last.copy(text = last.text + cleanText)
-                        } else {
-                            msgs.add(ChatMessage(role = ChatRole.AGENT, text = cleanText))
-                        }
-                        state.copy(messages = msgs, currentSessionStatus = "running")
-                    }
+                val stream = obj["stream"]?.jsonPrimitive?.contentOrNull ?: "stdout"
+                _uiState.update { state ->
+                    state.copy(
+                        messages = WsEventParser.appendChunk(state.messages, rawText, stream),
+                        currentSessionStatus = "running"
+                    )
                 }
             }
 
             "done" -> {
+                if (!matchesActiveSession(eventSid)) {
+                    bridgeClient.sendListSessions(workspace = activeWorkspace)
+                    return
+                }
                 val status = obj["status"]?.jsonPrimitive?.contentOrNull ?: "completed"
                 val exitCode = obj["exit_code"]?.jsonPrimitive?.intOrNull ?: 0
+                val lastInTokens = obj["last_input_tokens"]?.jsonPrimitive?.intOrNull
+                val turns = obj["turn_count"]?.jsonPrimitive?.intOrNull
+                val activeTitle = _uiState.value.sessions.firstOrNull { it.sessionId == eventSid }?.title.orEmpty()
+                val wasHandoff = _uiState.value.handoffPending
+                val lastAgentReply = _uiState.value.messages
+                    .lastOrNull { it.role == ChatRole.AGENT && it.stream == "stdout" }
+                    ?.text
+                    ?.trim()
+                    .orEmpty()
+
                 _uiState.update { state ->
+                    val completedActivities = state.liveActivities.map { it.copy(state = "completed") }
                     val extra = if (exitCode != 0) {
                         listOf(
                             ChatMessage(
@@ -391,7 +562,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     state.copy(
                         currentSessionStatus = status,
+                        currentSessionInputTokens = lastInTokens ?: state.currentSessionInputTokens,
+                        currentSessionTurnCount = turns ?: state.currentSessionTurnCount,
+                        handoffPending = false,
+                        liveActivities = completedActivities,
                         messages = state.messages + extra
+                    )
+                }
+                if (wasHandoff && exitCode == 0 && lastAgentReply.isNotBlank()) {
+                    startNewSession()
+                    val handoffDraft = "أكمل العمل بناءً على هذا الملخص المختصر للمحادثة السابقة:\n\n$lastAgentReply\n\nالخطوة التالية: "
+                    _uiState.update {
+                        it.copy(
+                            composerDraft = handoffDraft,
+                            pendingNotice = "تم التلخيص وفتح محادثة جديدة خفيفة التوكنز — عدّل الخطوة التالية وأرسل!"
+                        )
+                    }
+                }
+                if (!isAppInForeground && _uiState.value.settings.notificationsEnabled) {
+                    taskNotifier.notifyTaskFinished(
+                        sessionTitle = activeTitle,
+                        isError = exitCode != 0,
+                        detail = if (exitCode == 0) "النتيجة جاهزة للمراجعة" else "رمز الخروج: $exitCode"
                     )
                 }
                 bridgeClient.sendListSessions(workspace = activeWorkspace)
@@ -399,6 +591,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             "cancelled" -> {
+                if (!matchesActiveSession(eventSid)) {
+                    bridgeClient.sendListSessions(workspace = activeWorkspace)
+                    return
+                }
                 _uiState.update { state ->
                     state.copy(
                         currentSessionStatus = "cancelled",
@@ -413,9 +609,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             "error" -> {
                 val message = obj["message"]?.jsonPrimitive?.contentOrNull ?: "حدث خطأ غير متوقع"
+                awaitingNewSessionFromPrompt = false
+                val affectsCurrentSession = eventSid == null && _uiState.value.currentSessionStatus != "running" ||
+                    (eventSid != null && matchesActiveSession(eventSid))
                 _uiState.update { state ->
                     state.copy(
-                        currentSessionStatus = "error",
+                        currentSessionStatus = if (affectsCurrentSession) "error" else state.currentSessionStatus,
                         messages = state.messages + ChatMessage(
                             role = ChatRole.SYSTEM,
                             text = message,
@@ -423,52 +622,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     )
                 }
-            }
-        }
-    }
-
-    private fun parseSessionsArray(arr: JsonArray?): List<SessionSummaryDto> {
-        if (arr == null) return emptyList()
-        return arr.mapNotNull { elem ->
-            runCatching { json.decodeFromString<SessionSummaryDto>(elem.toString()) }.getOrNull()
-        }
-    }
-
-    private fun rebuildMessagesFromHistory(history: JsonArray?): List<ChatMessage> {
-        if (history == null) return emptyList()
-        val result = mutableListOf<ChatMessage>()
-        for (elem in history) {
-            val obj = elem as? JsonObject ?: continue
-            when (obj["type"]?.jsonPrimitive?.contentOrNull) {
-                "user_message" -> {
-                    val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    if (text.isNotBlank()) {
-                        result.add(ChatMessage(role = ChatRole.USER, text = text))
-                    }
-                }
-                "chunk" -> {
-                    val clean = BridgeFormatting.stripAnsi(obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty())
-                    if (clean.isNotEmpty()) {
-                        val last = result.lastOrNull()
-                        if (last != null && last.role == ChatRole.AGENT && !last.isError) {
-                            result[result.lastIndex] = last.copy(text = last.text + clean)
-                        } else {
-                            result.add(ChatMessage(role = ChatRole.AGENT, text = clean))
-                        }
-                    }
-                }
-                "cancelled" -> {
-                    result.add(ChatMessage(role = ChatRole.SYSTEM, text = "تم إيقاف المهمة"))
-                }
-                "error" -> {
-                    val msg = obj["message"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    if (msg.isNotBlank()) {
-                        result.add(ChatMessage(role = ChatRole.SYSTEM, text = msg, isError = true))
-                    }
+                if (affectsCurrentSession && !isAppInForeground && _uiState.value.settings.notificationsEnabled) {
+                    taskNotifier.notifyTaskFinished(
+                        sessionTitle = "Antigravity",
+                        isError = true,
+                        detail = message
+                    )
                 }
             }
         }
-        return result
     }
 
     // --- Models, Thinking Levels & Quota Usage ---
@@ -639,6 +801,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.updateSettings { it.copy(selectedWorkspace = cleanPath) }
             if (cleanPath != previous) {
                 loadWorkspaceSessionsAndAutoAttach(cleanPath)
+                refreshSkills()
             }
         }
     }
@@ -672,27 +835,120 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         } else {
-            _uiState.update {
-                it.copy(
-                    currentSessionId = null,
-                    currentSessionStatus = "idle",
-                    messages = emptyList()
-                )
-            }
+            startNewSession()
         }
     }
 
     fun startNewSession() {
+        awaitingNewSessionFromPrompt = false
+        if (_uiState.value.connectionState == ConnectionState.CONNECTED) {
+            bridgeClient.sendDetach()
+        }
         _uiState.update {
             it.copy(
                 currentSessionId = null,
                 currentSessionStatus = "idle",
-                messages = emptyList()
+                currentSessionInputTokens = 0,
+                currentSessionTurnCount = 0,
+                handoffPending = false,
+                messages = emptyList(),
+                liveActivities = emptyList()
             )
         }
     }
 
+    // --- Attachments (Images compressed automatically + Files) ---
+
+    fun addAttachmentFromUri(uri: Uri, onResult: ((Boolean, String) -> Unit)? = null) {
+        viewModelScope.launch {
+            val res = AttachmentHelper.loadFromUri(getApplication(), uri)
+            res.fold(
+                onSuccess = { att ->
+                    _uiState.update { state ->
+                        val next = (state.pendingAttachments + att).takeLast(5)
+                        state.copy(
+                            pendingAttachments = next,
+                            pendingNotice = if (onResult == null) "تم إرفاق ${att.filename} (${AttachmentHelper.formatSize(att.sizeBytes)})" else state.pendingNotice
+                        )
+                    }
+                    onResult?.invoke(
+                        true,
+                        if (att.isImage) {
+                            "تم إرفاق الصورة مضغوطة (${AttachmentHelper.formatSize(att.sizeBytes)}) لتوفير التوكنز"
+                        } else {
+                            "تم إرفاق ${att.filename} (${AttachmentHelper.formatSize(att.sizeBytes)})"
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    val msg = err.localizedMessage ?: "تعذّر قراءة الملف المرفق"
+                    if (onResult != null) onResult(false, msg) else _uiState.update { it.copy(pendingNotice = msg) }
+                }
+            )
+        }
+    }
+
+    fun removeAttachment(id: String) {
+        _uiState.update { state ->
+            state.copy(pendingAttachments = state.pendingAttachments.filterNot { it.id == id })
+        }
+    }
+
+    // --- Token-Saver: Compact & Smart Handoff ---
+
+    fun compactSession(sessionId: String? = _uiState.value.currentSessionId, onResult: (Boolean, String) -> Unit) {
+        val sid = sessionId?.takeIf { it.isNotBlank() }
+        val settings = _uiState.value.settings
+        if (sid == null || !settings.isServerConfigured) {
+            onResult(false, "لا توجد جلسة نشطة لضغطها")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCompactingSession = true) }
+            val res = bridgeClient.compactSession(settings.serverHost, settings.serverPort, settings.authToken, sid)
+            res.fold(
+                onSuccess = { compact ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isCompactingSession = false,
+                            currentSessionInputTokens = if (state.currentSessionId == sid) compact.lastInputTokens else state.currentSessionInputTokens,
+                            sessions = state.sessions.map { s ->
+                                if (s.sessionId == sid) s.copy(lastInputTokens = compact.lastInputTokens) else s
+                            }
+                        )
+                    }
+                    onResult(true, "تم ضغط سياق المحادثة بنجاح لتوفير التوكنز")
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(isCompactingSession = false) }
+                    onResult(false, err.localizedMessage ?: "تعذّر ضغط المحادثة — جرّب إرسال /compact")
+                }
+            )
+        }
+    }
+
+    fun startSmartHandoff(onResult: (Boolean, String) -> Unit) {
+        if (_uiState.value.connectionState != ConnectionState.CONNECTED) {
+            onResult(false, "تحقق من اتصالك بالسيرفر أولاً")
+            return
+        }
+        if (_uiState.value.currentSessionStatus == "running") {
+            onResult(false, "انتظر انتهاء المهمة الحالية أولاً")
+            return
+        }
+        _uiState.update { it.copy(handoffPending = true) }
+        val summaryPrompt = "لخّص حالة العمل الحالية في هذه المحادثة في نقاط قصيرة جداً (أقل من 10 أسطر): 1) ما تم إنجازه 2) أهم الملفات المعدّلة 3) الخطوة التالية مباشرة. بدون أي شرح إضافي."
+        val ok = sendCurrentPrompt(overrideText = summaryPrompt)
+        if (ok) {
+            onResult(true, "جارٍ توليد ملخص مضغوط وفتح محادثة جديدة...")
+        } else {
+            _uiState.update { it.copy(handoffPending = false) }
+            onResult(false, "تعذّر بدء التلخيص")
+        }
+    }
+
     fun attachToSession(sessionId: String) {
+        awaitingNewSessionFromPrompt = false
         if (_uiState.value.connectionState != ConnectionState.CONNECTED) {
             _uiState.update { it.copy(currentSessionId = sessionId) }
             connectAndSync()
@@ -701,23 +957,142 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun sendCurrentPrompt(overrideText: String? = null): Boolean {
-        val text = (overrideText ?: _uiState.value.composerDraft).trim()
-        if (text.isBlank()) return false
+    fun renameSession(sessionId: String, newTitle: String, onResult: (Boolean, String) -> Unit) {
+        val settings = _uiState.value.settings
+        val trimmed = newTitle.trim()
+        if (!settings.isServerConfigured || trimmed.isBlank()) {
+            onResult(false, "يرجى إدخال عنوان صالح للجلسة")
+            return
+        }
+        viewModelScope.launch {
+            val res = bridgeClient.renameSession(
+                host = settings.serverHost,
+                port = settings.serverPort,
+                token = settings.authToken,
+                sessionId = sessionId,
+                title = trimmed
+            )
+            res.fold(
+                onSuccess = {
+                    _uiState.update { state ->
+                        state.copy(
+                            sessions = state.sessions.map { s ->
+                                if (s.sessionId == sessionId) s.copy(title = trimmed) else s
+                            }
+                        )
+                    }
+                    onResult(true, "تمت إعادة تسمية المحادثة")
+                },
+                onFailure = { err ->
+                    onResult(false, err.localizedMessage ?: "فشلت إعادة التسمية")
+                }
+            )
+        }
+    }
+
+    fun deleteSession(sessionId: String, onResult: (Boolean, String) -> Unit) {
+        val settings = _uiState.value.settings
+        if (!settings.isServerConfigured) return
+        viewModelScope.launch {
+            val res = bridgeClient.deleteSession(
+                host = settings.serverHost,
+                port = settings.serverPort,
+                token = settings.authToken,
+                sessionId = sessionId
+            )
+            res.fold(
+                onSuccess = {
+                    val wasCurrent = _uiState.value.currentSessionId == sessionId
+                    if (wasCurrent) {
+                        startNewSession()
+                    }
+                    _uiState.update { state ->
+                        state.copy(sessions = state.sessions.filterNot { it.sessionId == sessionId })
+                    }
+                    onResult(true, "تم حذف المحادثة بنجاح")
+                },
+                onFailure = { err ->
+                    onResult(false, err.localizedMessage ?: "فشل حذف المحادثة")
+                }
+            )
+        }
+    }
+
+    fun sendCurrentPrompt(overrideText: String? = null, onError: ((String) -> Unit)? = null): Boolean {
+        val rawText = (overrideText ?: _uiState.value.composerDraft).trim()
+        val attachments = if (overrideText == null) _uiState.value.pendingAttachments else emptyList()
+        if (rawText.isBlank() && attachments.isEmpty()) return false
         if (_uiState.value.connectionState != ConnectionState.CONNECTED) {
             return false
         }
 
         val settings = _uiState.value.settings
+
+        if (attachments.isNotEmpty()) {
+            viewModelScope.launch {
+                _uiState.update { it.copy(isUploadingAttachments = true) }
+                val uploadedPaths = mutableListOf<String>()
+                for (att in attachments) {
+                    val up = bridgeClient.uploadAttachment(
+                        host = settings.serverHost,
+                        port = settings.serverPort,
+                        token = settings.authToken,
+                        body = UploadFileRequest(
+                            filename = att.filename,
+                            mimeType = att.mimeType,
+                            contentBase64 = att.contentBase64,
+                            workspace = settings.selectedWorkspace.takeIf { it.isNotBlank() }
+                        )
+                    )
+                    if (up.isFailure) {
+                        _uiState.update { it.copy(isUploadingAttachments = false) }
+                        onError?.invoke(up.exceptionOrNull()?.localizedMessage ?: "فشل رفع الملف ${att.filename}")
+                        return@launch
+                    }
+                    uploadedPaths.add(up.getOrThrow().path)
+                }
+                _uiState.update { it.copy(isUploadingAttachments = false, pendingAttachments = emptyList()) }
+                val prefix = uploadedPaths.joinToString("\n") { "[ملف مرفق على السيرفر: $it]" }
+                val combined = if (rawText.isBlank()) {
+                    "$prefix\nافحص الملف المرفق وأخبرني بملاحظاتك."
+                } else {
+                    "$prefix\n\n$rawText"
+                }
+                dispatchPromptToSocket(combined)
+            }
+            _uiState.update { it.copy(composerDraft = "") }
+            return true
+        }
+
+        val sent = dispatchPromptToSocket(rawText)
+        if (sent && overrideText == null) {
+            _uiState.update { it.copy(composerDraft = "") }
+        }
+        return sent
+    }
+
+    private fun dispatchPromptToSocket(text: String): Boolean {
+        val settings = _uiState.value.settings
+        val currentSid = _uiState.value.currentSessionId
+        if (currentSid == null) {
+            awaitingNewSessionFromPrompt = true
+        }
+        val finalPrompt = if (settings.ecoMode && !text.startsWith("/")) {
+            "$text\n(أجب باختصار شديد ومباشر لتوفير التوكنز بدون تكرار الكود كاملاً)"
+        } else {
+            text
+        }
         val sent = bridgeClient.sendPrompt(
-            prompt = text,
+            prompt = finalPrompt,
             workspace = settings.selectedWorkspace.takeIf { it.isNotBlank() },
-            sessionId = _uiState.value.currentSessionId,
+            sessionId = currentSid,
             model = settings.selectedModel.takeIf { it.isNotBlank() },
             thinkingLevel = settings.selectedThinkingLevel.takeIf { it.isNotBlank() }
         )
         if (sent) {
-            _uiState.update { it.copy(composerDraft = "") }
+            _uiState.update { it.copy(liveActivities = emptyList()) }
+        } else {
+            awaitingNewSessionFromPrompt = false
         }
         return sent
     }
@@ -779,11 +1154,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun addCustomMcp(
+    fun saveCustomMcp(
         name: String,
         command: String?,
         args: List<String>?,
         url: String?,
+        isEdit: Boolean = false,
         onResult: (Boolean, String) -> Unit
     ) {
         val settings = _uiState.value.settings
@@ -792,24 +1168,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            val res = bridgeClient.upsertMcpServer(
+            val res = if (isEdit) {
+                bridgeClient.patchMcpServer(
+                    host = settings.serverHost,
+                    port = settings.serverPort,
+                    token = settings.authToken,
+                    name = name.trim(),
+                    body = McpPatchRequest(
+                        command = command?.trim()?.takeIf { it.isNotBlank() },
+                        args = args,
+                        url = url?.trim()?.takeIf { it.isNotBlank() }
+                    )
+                )
+            } else {
+                bridgeClient.upsertMcpServer(
+                    host = settings.serverHost,
+                    port = settings.serverPort,
+                    token = settings.authToken,
+                    body = McpUpsertRequest(
+                        name = name.trim(),
+                        command = command?.trim()?.takeIf { it.isNotBlank() },
+                        args = args?.takeIf { it.isNotEmpty() },
+                        url = url?.trim()?.takeIf { it.isNotBlank() }
+                    )
+                )
+            }
+            res.fold(
+                onSuccess = {
+                    refreshMcpServers()
+                    onResult(
+                        true,
+                        if (isEdit) "تم تحديث خادم MCP بنجاح (مع نسخة .bak)" else "تم حفظ خادم MCP مع نسخة احتياطية (.bak)"
+                    )
+                },
+                onFailure = { err ->
+                    onResult(false, err.localizedMessage ?: "فشل حفظ خادم MCP")
+                }
+            )
+        }
+    }
+
+    fun toggleMcpServer(name: String, disabled: Boolean, onResult: (Boolean, String) -> Unit) {
+        val settings = _uiState.value.settings
+        if (!settings.isServerConfigured) return
+        viewModelScope.launch {
+            val res = bridgeClient.patchMcpServer(
                 host = settings.serverHost,
                 port = settings.serverPort,
                 token = settings.authToken,
-                body = McpUpsertRequest(
-                    name = name.trim(),
-                    command = command?.trim()?.takeIf { it.isNotBlank() },
-                    args = args?.takeIf { it.isNotEmpty() },
-                    url = url?.trim()?.takeIf { it.isNotBlank() }
-                )
+                name = name,
+                body = McpPatchRequest(disabled = disabled)
             )
             res.fold(
                 onSuccess = {
                     refreshMcpServers()
-                    onResult(true, "تم حفظ خادم MCP مع نسخة احتياطية (.bak)")
+                    onResult(true, if (disabled) "تم تعطيل $name" else "تم تفعيل $name")
                 },
                 onFailure = { err ->
-                    onResult(false, err.localizedMessage ?: "فشل حفظ خادم MCP")
+                    onResult(false, err.localizedMessage ?: "تعذّر تحديث حالة $name")
                 }
             )
         }
@@ -837,6 +1253,181 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // --- Skills Management ---
+
+    fun refreshSkills() {
+        val settings = _uiState.value.settings
+        if (!settings.isServerConfigured) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(skillsLoading = true, skillsError = null) }
+            val res = bridgeClient.getSkills(
+                host = settings.serverHost,
+                port = settings.serverPort,
+                token = settings.authToken,
+                workspace = settings.selectedWorkspace.takeIf { it.isNotBlank() }
+            )
+            res.fold(
+                onSuccess = { data ->
+                    _uiState.update { it.copy(skillsResponse = data, skillsLoading = false, skillsError = null) }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            skillsLoading = false,
+                            skillsError = err.localizedMessage ?: "تعذّر تحميل السكيلات"
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun installSkillTemplate(
+        templateKey: String,
+        scope: String,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        val settings = _uiState.value.settings
+        if (!settings.isServerConfigured) {
+            onResult(false, "اضبط اتصال السيرفر أولاً في الإعدادات")
+            return
+        }
+        viewModelScope.launch {
+            val res = bridgeClient.upsertSkill(
+                host = settings.serverHost,
+                port = settings.serverPort,
+                token = settings.authToken,
+                body = SkillUpsertRequest(
+                    template = templateKey,
+                    scope = scope,
+                    workspace = if (scope == "workspace") settings.selectedWorkspace.takeIf { it.isNotBlank() } else null
+                )
+            )
+            res.fold(
+                onSuccess = {
+                    refreshSkills()
+                    onResult(true, "تم تثبيت السكيل '$templateKey' بنجاح")
+                },
+                onFailure = { err ->
+                    onResult(false, err.localizedMessage ?: "فشل تثبيت السكيل")
+                }
+            )
+        }
+    }
+
+    fun saveCustomSkill(
+        name: String,
+        description: String,
+        content: String,
+        scope: String,
+        isEdit: Boolean = false,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        val settings = _uiState.value.settings
+        if (!settings.isServerConfigured) {
+            onResult(false, "اضبط اتصال السيرفر أولاً في الإعدادات")
+            return
+        }
+        val ws = if (scope == "workspace") settings.selectedWorkspace.takeIf { it.isNotBlank() } else null
+        viewModelScope.launch {
+            val res = if (isEdit) {
+                bridgeClient.patchSkill(
+                    host = settings.serverHost,
+                    port = settings.serverPort,
+                    token = settings.authToken,
+                    scope = scope,
+                    name = name.trim(),
+                    body = SkillPatchRequest(
+                        description = description.trim(),
+                        content = content.trim(),
+                        workspace = ws
+                    )
+                )
+            } else {
+                bridgeClient.upsertSkill(
+                    host = settings.serverHost,
+                    port = settings.serverPort,
+                    token = settings.authToken,
+                    body = SkillUpsertRequest(
+                        name = name.trim(),
+                        description = description.trim(),
+                        content = content.trim(),
+                        scope = scope,
+                        workspace = ws
+                    )
+                )
+            }
+            res.fold(
+                onSuccess = {
+                    refreshSkills()
+                    onResult(true, if (isEdit) "تم تحديث السكيل بنجاح" else "تم إنشاء السكيل وحفظه على السيرفر")
+                },
+                onFailure = { err ->
+                    onResult(false, err.localizedMessage ?: "فشل حفظ السكيل")
+                }
+            )
+        }
+    }
+
+    fun toggleSkill(
+        scope: String,
+        name: String,
+        enabled: Boolean,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        val settings = _uiState.value.settings
+        if (!settings.isServerConfigured) return
+        val ws = if (scope == "workspace") settings.selectedWorkspace.takeIf { it.isNotBlank() } else null
+        viewModelScope.launch {
+            val res = bridgeClient.patchSkill(
+                host = settings.serverHost,
+                port = settings.serverPort,
+                token = settings.authToken,
+                scope = scope,
+                name = name,
+                body = SkillPatchRequest(enabled = enabled, workspace = ws)
+            )
+            res.fold(
+                onSuccess = {
+                    refreshSkills()
+                    onResult(true, if (enabled) "تم تفعيل السكيل $name" else "تم تعطيل السكيل $name")
+                },
+                onFailure = { err ->
+                    onResult(false, err.localizedMessage ?: "تعذّر تحديث حالة السكيل")
+                }
+            )
+        }
+    }
+
+    fun deleteSkill(
+        scope: String,
+        name: String,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        val settings = _uiState.value.settings
+        if (!settings.isServerConfigured) return
+        val ws = if (scope == "workspace") settings.selectedWorkspace.takeIf { it.isNotBlank() } else null
+        viewModelScope.launch {
+            val res = bridgeClient.deleteSkill(
+                host = settings.serverHost,
+                port = settings.serverPort,
+                token = settings.authToken,
+                scope = scope,
+                name = name,
+                workspace = ws
+            )
+            res.fold(
+                onSuccess = {
+                    refreshSkills()
+                    onResult(true, "تم حذف السكيل $name")
+                },
+                onFailure = { err ->
+                    onResult(false, err.localizedMessage ?: "فشل حذف السكيل")
+                }
+            )
+        }
+    }
+
     // --- Prompts CRUD & Settings ---
 
     fun savePrompt(prompt: PromptTemplate) {
@@ -850,6 +1441,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repository.savePrompts(updated) }
     }
 
+    fun togglePromptFavorite(promptId: String) {
+        val updated = _uiState.value.prompts.map { p ->
+            if (p.id == promptId) p.copy(isFavorite = !p.isFavorite) else p
+        }
+        viewModelScope.launch { repository.savePrompts(updated) }
+    }
+
+    fun incrementPromptUsage(promptId: String) {
+        val updated = _uiState.value.prompts.map { p ->
+            if (p.id == promptId) p.copy(usageCount = p.usageCount + 1) else p
+        }
+        viewModelScope.launch { repository.savePrompts(updated) }
+    }
+
+    fun duplicatePrompt(prompt: PromptTemplate) {
+        val copy = prompt.copy(
+            id = UUID.randomUUID().toString(),
+            title = "${prompt.title} (نسخة)",
+            isFavorite = false,
+            usageCount = 0
+        )
+        val updated = listOf(copy) + _uiState.value.prompts
+        viewModelScope.launch { repository.savePrompts(updated) }
+    }
+
+    fun restoreDefaultPrompts(onResult: (Int) -> Unit) {
+        val current = _uiState.value.prompts
+        val existingIds = current.map { it.id }.toSet()
+        val missing = DefaultData.defaultPrompts.filter { it.id !in existingIds }
+        if (missing.isEmpty()) {
+            onResult(0)
+            return
+        }
+        viewModelScope.launch {
+            repository.savePrompts(current + missing)
+            onResult(missing.size)
+        }
+    }
+
     fun deletePrompt(promptId: String) {
         val updated = _uiState.value.prompts.filterNot { it.id == promptId }
         viewModelScope.launch { repository.savePrompts(updated) }
@@ -857,6 +1487,96 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setKeepScreenOn(enabled: Boolean) {
         viewModelScope.launch { repository.updateSettings { it.copy(keepScreenOn = enabled) } }
+    }
+
+    fun setNotificationsEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.updateSettings { it.copy(notificationsEnabled = enabled) } }
+    }
+
+    fun setChatFontScale(scale: Float) {
+        val clamped = scale.coerceIn(0.85f, 1.3f)
+        viewModelScope.launch { repository.updateSettings { it.copy(chatFontScale = clamped) } }
+    }
+
+    fun setShowSlashBar(visible: Boolean) {
+        viewModelScope.launch { repository.updateSettings { it.copy(showSlashBar = visible) } }
+    }
+
+    fun setShowLiveActivity(visible: Boolean) {
+        viewModelScope.launch { repository.updateSettings { it.copy(showLiveActivity = visible) } }
+    }
+
+    fun setEcoMode(enabled: Boolean) {
+        viewModelScope.launch { repository.updateSettings { it.copy(ecoMode = enabled) } }
+    }
+
+    fun setContextWarnTokens(threshold: Int) {
+        val safe = threshold.coerceIn(20_000, 300_000)
+        viewModelScope.launch { repository.updateSettings { it.copy(contextWarnTokens = safe) } }
+    }
+
+    fun refreshHealth(onResult: (Boolean, String) -> Unit) {
+        val settings = _uiState.value.settings
+        if (!settings.isServerConfigured) {
+            onResult(false, "بيانات السيرفر غير مكتملة")
+            return
+        }
+        viewModelScope.launch {
+            val res = bridgeClient.getHealth(settings.serverHost, settings.serverPort, settings.authToken, refresh = true)
+            res.fold(
+                onSuccess = { health ->
+                    _uiState.update { it.copy(health = health) }
+                    onResult(true, "السيرفر نشط (v${health.version}) • مهام نشطة: ${health.activeTasks}")
+                },
+                onFailure = { err ->
+                    onResult(false, err.localizedMessage ?: "تعذّر الوصول للسيرفر")
+                }
+            )
+        }
+    }
+
+    fun disconnectServer() {
+        cancelScheduledReconnect()
+        bridgeClient.disconnectWebSocket()
+        _uiState.update {
+            it.copy(
+                connectionState = ConnectionState.DISCONNECTED,
+                connectionMessage = "تم قطع الاتصال يدوياً"
+            )
+        }
+    }
+
+    fun clearServerConfig(onDone: () -> Unit) {
+        cancelScheduledReconnect()
+        bridgeClient.disconnectWebSocket()
+        viewModelScope.launch {
+            repository.updateSettings {
+                it.copy(
+                    serverHost = "",
+                    serverPort = 8765,
+                    authToken = "",
+                    selectedWorkspace = "",
+                    selectedModel = ""
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    connectionState = ConnectionState.UNCONFIGURED,
+                    connectionMessage = null,
+                    health = null,
+                    workspaces = emptyList(),
+                    sessions = emptyList(),
+                    currentSessionId = null,
+                    currentSessionStatus = "idle",
+                    messages = emptyList(),
+                    liveActivities = emptyList(),
+                    usage = null,
+                    mcpResponse = null,
+                    skillsResponse = null
+                )
+            }
+            onDone()
+        }
     }
 
     fun exportBackup(onResult: (String) -> Unit) {
@@ -869,6 +1589,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        cancelScheduledReconnect()
         bridgeClient.disconnectWebSocket()
     }
 }

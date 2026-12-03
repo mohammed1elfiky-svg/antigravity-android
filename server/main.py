@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextlib
+import re
 import shutil
-import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 import uvicorn
@@ -21,9 +24,13 @@ from auth import authenticate_websocket, require_bearer_auth
 from config import Settings, resolve_available_port, validate_tailscale_host
 from mcp_manager import McpConfigError, McpManager
 from session_manager import ChatSession, SessionManager
-from workspaces import list_allowed_workspaces, validate_workspace_path
+from skills_manager import SkillConfigError, SkillsManager
+from workspaces import list_allowed_workspaces_async, validate_workspace_path
 
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.4.0"
+AGY_PROBE_CACHE_TTL_SECONDS = 60.0
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
+SAFE_UPLOAD_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
 
 class McpServerUpsertRequest(BaseModel):
@@ -38,24 +45,70 @@ class McpServerUpsertRequest(BaseModel):
     disabled: bool | None = Field(default=None, description="Optionally disable server without deleting")
 
 
-def _probe_agy_binary(agy_bin: str) -> dict[str, Any]:
+class McpServerPatchRequest(BaseModel):
+    command: str | None = Field(default=None, description="Updated command for stdio MCP server")
+    args: list[str] | None = Field(default=None, description="Updated args list")
+    env: dict[str, str] | None = Field(default=None, description="Updated env map")
+    url: str | None = Field(default=None, description="Updated remote HTTP MCP server URL")
+    headers: dict[str, str] | None = Field(default=None, description="Updated headers map")
+    disabled: bool | None = Field(default=None, description="Enable/disable server without deleting")
+
+
+class SessionRenameRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120, description="New human-readable session title")
+
+
+class UploadFileRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=200, description="Original filename")
+    mime_type: str | None = Field(default=None, description="Optional MIME type")
+    content_base64: str = Field(..., min_length=1, description="Base64-encoded file bytes")
+    workspace: str | None = Field(default=None, description="Target workspace directory")
+
+
+class SkillUpsertRequest(BaseModel):
+    name: str | None = Field(default=None, description="Lowercase hyphenated skill name")
+    template: str | None = Field(default=None, description="Optional preset template name")
+    description: str | None = Field(default=None, description="When Antigravity should trigger this skill")
+    content: str | None = Field(default=None, description="Markdown instructions body")
+    scope: str = Field(default="global", description="'global' or 'workspace'")
+    workspace: str | None = Field(default=None, description="Required when scope='workspace'")
+    enabled: bool = Field(default=True, description="Whether skill is active")
+
+
+class SkillPatchRequest(BaseModel):
+    description: str | None = Field(default=None, description="Updated trigger description")
+    content: str | None = Field(default=None, description="Updated Markdown instructions")
+    enabled: bool | None = Field(default=None, description="Enable/disable skill without deleting")
+    workspace: str | None = Field(default=None, description="Required when scope='workspace'")
+
+
+async def _probe_agy_binary_async(agy_bin: str) -> dict[str, Any]:
     resolved = shutil.which(agy_bin)
     if not resolved:
         return {"available": False, "path": None, "version": None}
 
     version: str | None = None
     try:
-        proc = subprocess.run(
-            [resolved, "--version"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
+        proc = await asyncio.create_subprocess_exec(
+            resolved,
+            "--version",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
-        out = (proc.stdout or proc.stderr or "").strip()
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return {"available": True, "path": resolved, "version": None}
+        out = (
+            stdout_b.decode("utf-8", errors="replace")
+            or stderr_b.decode("utf-8", errors="replace")
+        ).strip()
         if out:
             version = out.splitlines()[0]
-    except subprocess.SubprocessError:
+    except OSError:
         pass
 
     return {"available": True, "path": resolved, "version": version}
@@ -100,6 +153,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = app_settings
     app.state.started_at = started_at
     app.state.agy_service = agy_service
+    app.state.agy_probe_cache = None
+    app.state.agy_probe_cache_at = 0.0
     app.state.session_manager = SessionManager(
         agy_bin=app_settings.agy_bin,
         agy_extra_args=app_settings.agy_extra_args,
@@ -110,13 +165,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         on_turn_complete=_on_turn_complete,
     )
     app.state.mcp_manager = McpManager(app_settings.mcp_config_path)
+    app.state.skills_manager = SkillsManager(app_settings.mcp_config_path.parent / "skills")
+
+    async def _get_agy_info(force: bool = False) -> dict[str, Any]:
+        now = time.time()
+        if (
+            not force
+            and app.state.agy_probe_cache is not None
+            and (now - app.state.agy_probe_cache_at) < AGY_PROBE_CACHE_TTL_SECONDS
+        ):
+            return app.state.agy_probe_cache
+        info = await _probe_agy_binary_async(app.state.settings.agy_bin)
+        app.state.agy_probe_cache = info
+        app.state.agy_probe_cache_at = now
+        return info
 
     # ------------------------------------------------------------------
     # 1. Health Endpoint
     # ------------------------------------------------------------------
     @app.get("/api/health", dependencies=[Depends(require_bearer_auth)])
-    async def health() -> dict[str, Any]:
-        agy_info = _probe_agy_binary(app.state.settings.agy_bin)
+    async def health(refresh: bool = Query(default=False)) -> dict[str, Any]:
+        agy_info = await _get_agy_info(force=refresh)
         mgr: SessionManager = app.state.session_manager
         return {
             "status": "ok",
@@ -134,7 +203,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ------------------------------------------------------------------
     @app.get("/api/workspaces", dependencies=[Depends(require_bearer_auth)])
     async def workspaces() -> dict[str, Any]:
-        items = list_allowed_workspaces(app.state.settings.allowed_workspaces)
+        items = await list_allowed_workspaces_async(app.state.settings.allowed_workspaces)
         return {
             "count": len(items),
             "workspaces": [asdict(item) for item in items],
@@ -191,6 +260,79 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
         return {"cancelled": True, "session_id": session_id}
 
+    @app.patch("/api/sessions/{session_id}", dependencies=[Depends(require_bearer_auth)])
+    async def rename_session_http(session_id: str, body: SessionRenameRequest) -> dict[str, Any]:
+        mgr: SessionManager = app.state.session_manager
+        try:
+            updated = mgr.rename_session(session_id, body.title)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        if updated is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+        return {"session": updated.to_summary()}
+
+    @app.delete("/api/sessions/{session_id}", dependencies=[Depends(require_bearer_auth)])
+    async def delete_session_http(session_id: str) -> dict[str, Any]:
+        mgr: SessionManager = app.state.session_manager
+        deleted = await mgr.delete_session(session_id)
+        if not deleted:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+        return {"deleted": True, "session_id": session_id}
+
+    @app.post("/api/sessions/{session_id}/compact", dependencies=[Depends(require_bearer_auth)])
+    async def compact_session_http(session_id: str) -> dict[str, Any]:
+        mgr: SessionManager = app.state.session_manager
+        try:
+            return await mgr.compact_session(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+
+    # ------------------------------------------------------------------
+    # 5b. Safe Image & File Upload Endpoint for Chat Attachments
+    # ------------------------------------------------------------------
+    @app.post("/api/uploads", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_bearer_auth)])
+    async def upload_attachment(body: UploadFileRequest) -> dict[str, Any]:
+        try:
+            raw_bytes = base64.b64decode(body.content_base64, validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid base64 payload.")
+
+        if len(raw_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"File exceeds maximum allowed size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
+            )
+
+        if body.workspace and body.workspace.strip():
+            try:
+                ws_path = validate_workspace_path(body.workspace, app.state.settings.allowed_workspaces)
+            except PermissionError as exc:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+            upload_dir = ws_path / ".antigravity-uploads"
+        else:
+            upload_dir = app.state.settings.data_dir / "uploads"
+
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        base_name = Path(body.filename).name
+        safe_name = SAFE_UPLOAD_NAME_RE.sub("_", base_name).strip("._") or "attachment.bin"
+        stamped_name = f"{int(time.time() * 1000)}_{safe_name}"
+        dest = (upload_dir / stamped_name).resolve()
+        dest.relative_to(upload_dir.resolve())
+        dest.write_bytes(raw_bytes)
+
+        return {
+            "path": str(dest),
+            "filename": safe_name,
+            "size_bytes": len(raw_bytes),
+            "mime_type": body.mime_type or "application/octet-stream",
+        }
+
     @app.websocket("/ws/chat")
     async def ws_chat(websocket: WebSocket) -> None:
         if not await authenticate_websocket(websocket):
@@ -199,7 +341,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await websocket.accept()
         mgr: SessionManager = app.state.session_manager
         svc: AgyService = app.state.agy_service
-        agy_info = _probe_agy_binary(app.state.settings.agy_bin)
+        agy_info = await _get_agy_info()
+        send_lock = asyncio.Lock()
+
+        async def _ws_send(data: dict[str, Any]) -> bool:
+            try:
+                async with send_lock:
+                    await websocket.send_json(data)
+                return True
+            except Exception:
+                return False
 
         initial_ws_param = websocket.query_params.get("workspace")
         initial_ws_filter = None
@@ -210,7 +361,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     app.state.settings.allowed_workspaces,
                 )
 
-        await websocket.send_json(
+        await _ws_send(
             {
                 "type": "connected",
                 "server_version": SERVER_VERSION,
@@ -240,7 +391,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             nonlocal attached_session, attached_queue, forwarder_task
             if attached_session is not None and attached_session.session_id == session.session_id:
                 if send_replay:
-                    await websocket.send_json(session.to_state_event())
+                    await _ws_send(session.to_state_event())
                 return
 
             await _detach_current()
@@ -249,12 +400,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             attached_queue = queue
 
             if send_replay:
-                await websocket.send_json(session.to_state_event())
+                await _ws_send(session.to_state_event())
 
             async def _forward_events() -> None:
                 while True:
                     event = await queue.get()
-                    await websocket.send_json(event)
+                    ok = await _ws_send(event)
+                    if not ok:
+                        break
 
             forwarder_task = asyncio.create_task(_forward_events())
 
@@ -269,13 +422,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             while True:
                 payload = await websocket.receive_json()
                 if not isinstance(payload, dict):
-                    await websocket.send_json({"type": "error", "message": "Expected JSON object."})
+                    await _ws_send({"type": "error", "message": "Expected JSON object."})
                     continue
 
                 msg_type = str(payload.get("type", "")).strip().lower()
 
                 if msg_type == "ping":
-                    await websocket.send_json({"type": "pong", "timestamp": time.time()})
+                    await _ws_send({"type": "pong", "timestamp": time.time()})
 
                 elif msg_type == "list_sessions":
                     ws_filter_raw = payload.get("workspace")
@@ -287,9 +440,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 app.state.settings.allowed_workspaces,
                             )
                         except (ValueError, PermissionError) as exc:
-                            await websocket.send_json({"type": "error", "message": str(exc)})
+                            await _ws_send({"type": "error", "message": str(exc)})
                             continue
-                    await websocket.send_json(
+                    await _ws_send(
                         {
                             "type": "sessions",
                             "workspace": str(ws_filter) if ws_filter else None,
@@ -301,11 +454,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     sid = str(payload.get("session_id", "")).strip()
                     target = mgr.get_session(sid)
                     if target is None:
-                        await websocket.send_json(
+                        await _ws_send(
                             {"type": "error", "message": f"Session '{sid}' not found."}
                         )
                     else:
                         await _attach_to(target, send_replay=True)
+
+                elif msg_type == "detach":
+                    previous_sid = attached_session.session_id if attached_session else None
+                    await _detach_current()
+                    await _ws_send({"type": "detached", "session_id": previous_sid})
 
                 elif msg_type == "cancel":
                     sid = str(
@@ -313,13 +471,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         or (attached_session.session_id if attached_session else "")
                     ).strip()
                     if not sid:
-                        await websocket.send_json(
+                        await _ws_send(
                             {"type": "error", "message": "No session_id provided to cancel."}
                         )
                     else:
                         found = await mgr.cancel_session(sid)
                         if not found:
-                            await websocket.send_json(
+                            await _ws_send(
                                 {"type": "error", "message": f"Session '{sid}' not found."}
                             )
 
@@ -329,10 +487,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     requested_sid = payload.get("session_id")
                     requested_model = payload.get("model")
                     requested_level = payload.get("thinking_level") or payload.get("effort")
-                    extra_args = payload.get("extra_args")
-                    if extra_args is not None and not isinstance(extra_args, list):
-                        await websocket.send_json(
-                            {"type": "error", "message": "extra_args must be a list."}
+
+                    if payload.get("extra_args"):
+                        await _ws_send(
+                            {
+                                "type": "error",
+                                "message": "Client-supplied extra_args are disabled for security. Configure AGY_EXTRA_ARGS on the server.",
+                            }
                         )
                         continue
 
@@ -370,7 +531,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
                         await _attach_to(session, send_replay=not created)
                         if created:
-                            await websocket.send_json(
+                            await _ws_send(
                                 {
                                     "type": "session_created",
                                     "session_id": session.session_id,
@@ -383,20 +544,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         await mgr.start_prompt(
                             session=session,
                             prompt=prompt_text,
-                            extra_args=[str(a) for a in (extra_args or [])],
+                            extra_args=[],
                             model=resolved_model,
                             thinking_level=resolved_level,
                         )
                     except (ValueError, PermissionError, RuntimeError) as exc:
-                        await websocket.send_json({"type": "error", "message": str(exc)})
+                        await _ws_send({"type": "error", "message": str(exc)})
 
                 else:
-                    await websocket.send_json(
+                    await _ws_send(
                         {
                             "type": "error",
                             "message": (
                                 f"Unknown message type '{msg_type}'. "
-                                "Supported: prompt, attach, cancel, list_sessions, ping."
+                                "Supported: prompt, attach, detach, cancel, list_sessions, ping."
                             ),
                         }
                     )
@@ -435,12 +596,99 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except McpConfigError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
+    @app.patch("/api/mcp/{name}", dependencies=[Depends(require_bearer_auth)])
+    async def patch_mcp_server(name: str, body: McpServerPatchRequest) -> dict[str, Any]:
+        mcp: McpManager = app.state.mcp_manager
+        try:
+            return mcp.patch_server(
+                name,
+                command=body.command,
+                args=body.args,
+                env=body.env,
+                url=body.url,
+                headers=body.headers,
+                disabled=body.disabled,
+            )
+        except McpConfigError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+
     @app.delete("/api/mcp/{name}", dependencies=[Depends(require_bearer_auth)])
     async def delete_mcp_server(name: str) -> dict[str, Any]:
         mcp: McpManager = app.state.mcp_manager
         try:
             return mcp.delete_server(name)
         except McpConfigError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+
+    # ------------------------------------------------------------------
+    # 7. Antigravity Skills Endpoints (~/.gemini/config/skills & .agents/skills)
+    # ------------------------------------------------------------------
+    def _resolve_optional_workspace(raw_ws: str | None):
+        if not raw_ws or not raw_ws.strip():
+            return None
+        try:
+            return validate_workspace_path(raw_ws, app.state.settings.allowed_workspaces)
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    @app.get("/api/skills", dependencies=[Depends(require_bearer_auth)])
+    async def list_skills(workspace: str | None = Query(default=None)) -> dict[str, Any]:
+        sm: SkillsManager = app.state.skills_manager
+        ws_path = _resolve_optional_workspace(workspace)
+        return sm.list_skills(workspace=ws_path)
+
+    @app.post("/api/skills", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_bearer_auth)])
+    async def upsert_skill(body: SkillUpsertRequest) -> dict[str, Any]:
+        sm: SkillsManager = app.state.skills_manager
+        ws_path = _resolve_optional_workspace(body.workspace)
+        try:
+            return sm.upsert_skill(
+                name=body.name,
+                template=body.template,
+                description=body.description,
+                content=body.content,
+                scope=body.scope,
+                workspace=ws_path,
+                enabled=body.enabled,
+            )
+        except SkillConfigError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    @app.patch("/api/skills/{scope}/{name}", dependencies=[Depends(require_bearer_auth)])
+    async def patch_skill(scope: str, name: str, body: SkillPatchRequest) -> dict[str, Any]:
+        sm: SkillsManager = app.state.skills_manager
+        ws_path = _resolve_optional_workspace(body.workspace)
+        try:
+            return sm.patch_skill(
+                scope=scope,
+                name=name,
+                workspace=ws_path,
+                description=body.description,
+                content=body.content,
+                enabled=body.enabled,
+            )
+        except SkillConfigError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+
+    @app.delete("/api/skills/{scope}/{name}", dependencies=[Depends(require_bearer_auth)])
+    async def delete_skill(
+        scope: str,
+        name: str,
+        workspace: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        sm: SkillsManager = app.state.skills_manager
+        ws_path = _resolve_optional_workspace(workspace)
+        try:
+            return sm.delete_skill(scope=scope, name=name, workspace=ws_path)
+        except SkillConfigError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))

@@ -9,21 +9,29 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/.env"
 VENV_DIR="${SCRIPT_DIR}/.venv"
 SERVICE_NAME="antigravity-bridge"
+USER_PORT_OVERRIDE="${PORT:-}"
 DEFAULT_PORT="${PORT:-8765}"
 ROTATE_TOKEN="false"
+SHOW_QR_ONLY="false"
 
 for arg in "$@"; do
     case "$arg" in
         --rotate-token) ROTATE_TOKEN="true" ;;
+        --show-qr) SHOW_QR_ONLY="true" ;;
         --help|-h)
             cat <<'EOF'
-Usage: ./install.sh [--rotate-token]
+Usage: ./install.sh [--rotate-token] [--show-qr]
+
+Options:
+  --rotate-token                         Generate a fresh AUTH_TOKEN and restart service
+  --show-qr                              Display current connection details and pairing QR code only
 
 Environment overrides (optional):
   PORT=8765                              Preferred listening port (auto-checked for conflicts)
   ALLOWED_WORKSPACES=/path/a,/path/b     Comma-separated allowed project directories
   AGY_BIN=agy                            Path to Antigravity CLI binary
-  USE_PTY=true                           Enable PTY streaming (default: true)
+  AGY_STREAM_JSON=true                   Enable stream-json session continuity (default: true)
+  USE_PTY=true                           Enable PTY streaming when stream-json is disabled
 EOF
             exit 0
             ;;
@@ -41,6 +49,61 @@ info()  { echo -e "${CYAN}[INFO]${NC} $*"; }
 ok()    { echo -e "${GREEN}[OK]${NC} $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+
+print_pairing_qr() {
+    local host="$1"
+    local port="$2"
+    local token="$3"
+    local py_bin="${VENV_DIR}/bin/python"
+    if [[ ! -x "${py_bin}" ]]; then
+        py_bin="$(command -v python3 || true)"
+    fi
+    if [[ -z "${py_bin}" ]]; then
+        return 0
+    fi
+
+    local pair_uri
+    pair_uri="$("${py_bin}" - "${host}" "${port}" "${token}" <<'PY'
+import sys, urllib.parse
+host, port, token = sys.argv[1], sys.argv[2], sys.argv[3]
+qs = urllib.parse.urlencode({"host": host, "port": port, "token": token})
+print(f"antigravity://connect?{qs}")
+PY
+)"
+    echo -e "  ${BOLD}Quick-Pair URI :${NC} ${pair_uri}"
+    echo ""
+    "${py_bin}" - "${pair_uri}" <<'PY' || true
+import sys
+uri = sys.argv[1]
+try:
+    import segno
+    print("  Scan this QR code from Antigravity Android (Settings -> Scan QR):")
+    print("")
+    qr = segno.make(uri, error="m")
+    qr.terminal(compact=True)
+except Exception:
+    print("  (Tip: install 'segno' in .venv to render terminal QR codes)")
+PY
+}
+
+if [[ "${SHOW_QR_ONLY}" == "true" ]]; then
+    if [[ ! -f "${ENV_FILE}" ]]; then
+        error "No configuration found at ${ENV_FILE}. Run ./install.sh first."
+        exit 1
+    fi
+    CUR_HOST="$(grep -E '^TAILSCALE_HOST=' "${ENV_FILE}" | head -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+    CUR_PORT="$(grep -E '^PORT=' "${ENV_FILE}" | head -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+    CUR_TOKEN="$(grep -E '^AUTH_TOKEN=' "${ENV_FILE}" | head -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+    echo -e "${GREEN}${BOLD}============================================================${NC}"
+    echo -e "${GREEN}${BOLD}   Antigravity Server Bridge — Pairing Information          ${NC}"
+    echo -e "${GREEN}${BOLD}============================================================${NC}"
+    echo -e "  ${BOLD}Tailscale Host :${NC} ${CUR_HOST}"
+    echo -e "  ${BOLD}Port           :${NC} ${CUR_PORT}"
+    echo -e "  ${BOLD}Auth Token     :${NC} ${CUR_TOKEN}"
+    print_pairing_qr "${CUR_HOST}" "${CUR_PORT}" "${CUR_TOKEN}"
+    echo -e "${GREEN}${BOLD}============================================================${NC}"
+    exit 0
+fi
 
 # Resolve real user when invoked via sudo
 TARGET_USER="${SUDO_USER:-$(id -un)}"
@@ -107,8 +170,29 @@ python3 -m venv "${VENV_DIR}"
 "${VENV_DIR}/bin/pip" install -r "${SCRIPT_DIR}/requirements.txt" --quiet
 ok "Virtual environment ready."
 
-# 5. Check port availability & avoid conflicts with any existing service
-CHOSEN_PORT="$("${VENV_DIR}/bin/python" - "${TAILSCALE_IP}" "${DEFAULT_PORT}" <<'PY'
+# 5. Preserve existing port when our own service is already active, otherwise check availability
+EXISTING_PORT=""
+if [[ -f "${ENV_FILE}" ]]; then
+    EXISTING_PORT="$(grep -E '^PORT=' "${ENV_FILE}" | head -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+    if [[ -z "${USER_PORT_OVERRIDE}" ]] && [[ -n "${EXISTING_PORT}" ]]; then
+        DEFAULT_PORT="${EXISTING_PORT}"
+    fi
+fi
+
+SERVICE_ALREADY_RUNNING="false"
+if command -v systemctl >/dev/null 2>&1; then
+    if [[ "$(id -u)" -eq 0 ]] && systemctl is-active --quiet "${SERVICE_NAME}.service" 2>/dev/null; then
+        SERVICE_ALREADY_RUNNING="true"
+    elif [[ "$(id -u)" -ne 0 ]] && systemctl --user is-active --quiet "${SERVICE_NAME}.service" 2>/dev/null; then
+        SERVICE_ALREADY_RUNNING="true"
+    fi
+fi
+
+if [[ "${SERVICE_ALREADY_RUNNING}" == "true" ]] && [[ -n "${EXISTING_PORT}" ]] && [[ "${DEFAULT_PORT}" == "${EXISTING_PORT}" ]]; then
+    CHOSEN_PORT="${EXISTING_PORT}"
+    ok "Preserving active service port ${CHOSEN_PORT} (will restart ${SERVICE_NAME}.service in place)."
+else
+    CHOSEN_PORT="$("${VENV_DIR}/bin/python" - "${TAILSCALE_IP}" "${DEFAULT_PORT}" <<'PY'
 import socket, sys
 
 host = sys.argv[1]
@@ -130,7 +214,6 @@ def is_free(h: str, p: int) -> bool:
         except OSError:
             return False
 
-# If our own service is already running on preferred port, systemctl restart will reuse it
 for candidate in range(preferred, preferred + 100):
     if is_free(host, candidate):
         print(candidate)
@@ -139,10 +222,11 @@ raise SystemExit(1)
 PY
 )"
 
-if [[ "${CHOSEN_PORT}" != "${DEFAULT_PORT}" ]]; then
-    warn "Port ${DEFAULT_PORT} is already in use by another process — selected free port ${CHOSEN_PORT}."
-else
-    ok "Port ${CHOSEN_PORT} is available on ${TAILSCALE_IP}."
+    if [[ "${CHOSEN_PORT}" != "${DEFAULT_PORT}" ]]; then
+        warn "Port ${DEFAULT_PORT} is already in use by another process — selected free port ${CHOSEN_PORT}."
+    else
+        ok "Port ${CHOSEN_PORT} is available on ${TAILSCALE_IP}."
+    fi
 fi
 
 # 6. Generate or preserve secure AUTH_TOKEN
@@ -178,6 +262,10 @@ if [[ -z "${WORKSPACES}" ]]; then
     fi
 fi
 
+STREAM_JSON_VAL="${AGY_STREAM_JSON:-true}"
+USE_PTY_VAL="${USE_PTY:-true}"
+DATA_DIR_VAL="${BRIDGE_DATA_DIR:-${TARGET_HOME}/.gemini/antigravity-bridge}"
+
 # 8. Write .env with strict permissions (chmod 600)
 cat > "${ENV_FILE}" <<EOF
 # Auto-generated by server/install.sh on $(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -189,7 +277,9 @@ AUTH_TOKEN=${AUTH_TOKEN}
 ALLOWED_WORKSPACES=${WORKSPACES}
 AGY_BIN=${AGY_PATH}
 AGY_EXTRA_ARGS=
-USE_PTY=true
+USE_PTY=${USE_PTY_VAL}
+AGY_STREAM_JSON=${STREAM_JSON_VAL}
+BRIDGE_DATA_DIR=${DATA_DIR_VAL}
 TASK_TIMEOUT_SECONDS=0
 MCP_CONFIG_PATH=${TARGET_HOME}/.gemini/config/mcp_config.json
 EOF
@@ -200,7 +290,7 @@ if [[ "$(id -u)" -eq 0 ]] && [[ "${TARGET_USER}" != "root" ]]; then
 fi
 ok "Wrote secured configuration to ${ENV_FILE} (permissions 600)."
 
-# 9. Create & start systemd service
+# 9. Create & start/restart systemd service
 SERVICE_PATH_ENV="${TARGET_HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 SERVICE_CONTENT="[Unit]
 Description=Antigravity Server Bridge (Tailscale-Only)
@@ -248,7 +338,8 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 EOF
         systemctl daemon-reload
-        systemctl enable --now "${SERVICE_NAME}.service"
+        systemctl enable "${SERVICE_NAME}.service"
+        systemctl restart "${SERVICE_NAME}.service"
         SYSTEMD_INSTALLED="system"
         ok "Installed and started system systemd service: ${SERVICE_NAME}.service"
     else
@@ -257,7 +348,8 @@ EOF
         UNIT_FILE="${USER_SYSTEMD_DIR}/${SERVICE_NAME}.service"
         echo "${SERVICE_CONTENT/WantedBy=multi-user.target/WantedBy=default.target}" > "${UNIT_FILE}"
         if systemctl --user daemon-reload >/dev/null 2>&1; then
-            systemctl --user enable --now "${SERVICE_NAME}.service"
+            systemctl --user enable "${SERVICE_NAME}.service"
+            systemctl --user restart "${SERVICE_NAME}.service"
             if command -v loginctl >/dev/null 2>&1; then
                 loginctl enable-linger "${TARGET_USER}" >/dev/null 2>&1 || true
             fi
@@ -290,7 +382,7 @@ if [[ "${SYSTEMD_INSTALLED}" != "false" ]]; then
     fi
 fi
 
-# 11. Print ready-to-use connection details for the Android app
+# 11. Print ready-to-use connection details + QR code for the Android app
 echo ""
 echo -e "${GREEN}${BOLD}============================================================${NC}"
 echo -e "${GREEN}${BOLD}   Antigravity Server Bridge Installed Successfully!        ${NC}"
@@ -301,8 +393,11 @@ echo -e "  ${BOLD}HTTP Base URL  :${NC} http://${TAILSCALE_IP}:${CHOSEN_PORT}"
 echo -e "  ${BOLD}WebSocket URL  :${NC} ws://${TAILSCALE_IP}:${CHOSEN_PORT}/ws/chat"
 echo -e "  ${BOLD}Auth Token     :${NC} ${AUTH_TOKEN}"
 echo -e "  ${BOLD}Workspaces     :${NC} ${WORKSPACES}"
+echo ""
+print_pairing_qr "${TAILSCALE_IP}" "${CHOSEN_PORT}" "${AUTH_TOKEN}"
 echo -e "${GREEN}${BOLD}============================================================${NC}"
 echo ""
+echo -e "Tip: Show the pairing QR code anytime with: ./install.sh --show-qr"
 echo -e "Quick verification command (from your server or any Tailscale device):"
 echo -e "  curl -H \"Authorization: Bearer ${AUTH_TOKEN}\" http://${TAILSCALE_IP}:${CHOSEN_PORT}/api/health"
 echo ""

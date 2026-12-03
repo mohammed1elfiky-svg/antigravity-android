@@ -31,11 +31,12 @@ def _make_title(prompt: str, max_len: int = 72) -> str:
 
 
 def _compact_history(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge consecutive chunk events on the same stream to keep persisted sessions compact."""
+    """Merge consecutive chunk events on the same stream and deduplicate repeated activity events."""
     compacted: list[dict[str, Any]] = []
     for ev in events:
+        ev_type = ev.get("type")
         if (
-            ev.get("type") == "chunk"
+            ev_type == "chunk"
             and compacted
             and compacted[-1].get("type") == "chunk"
             and compacted[-1].get("stream") == ev.get("stream")
@@ -45,9 +46,95 @@ def _compact_history(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "text": str(compacted[-1].get("text", "")) + str(ev.get("text", "")),
                 "timestamp": ev.get("timestamp", compacted[-1].get("timestamp")),
             }
+        elif (
+            ev_type == "activity"
+            and compacted
+            and compacted[-1].get("type") == "activity"
+            and compacted[-1].get("label") == ev.get("label")
+            and compacted[-1].get("kind") == ev.get("kind")
+        ):
+            compacted[-1] = {
+                **compacted[-1],
+                "state": ev.get("state", compacted[-1].get("state")),
+                "detail": ev.get("detail") or compacted[-1].get("detail"),
+                "timestamp": ev.get("timestamp", compacted[-1].get("timestamp")),
+            }
         else:
             compacted.append(dict(ev))
     return compacted[-MAX_PERSISTED_EVENTS_PER_SESSION:]
+
+
+def _format_activity_from_step(su: dict[str, Any]) -> dict[str, str] | None:
+    """Extract a concise human-readable activity descriptor from a `step_update` payload."""
+    step_type = str(su.get("step_type") or su.get("type") or "").strip().lower()
+    state = str(su.get("state") or su.get("status") or "active").strip().lower()
+
+    # Ignore pure agent response text steps (handled via text_delta)
+    if step_type in {"agent_response", "response", "final_response", "message"}:
+        return None
+
+    tool_name = str(
+        su.get("tool_name")
+        or su.get("tool")
+        or su.get("name")
+        or (su.get("tool_call") or {}).get("name", "")
+        or ""
+    ).strip()
+
+    detail = str(
+        su.get("summary")
+        or su.get("title")
+        or su.get("description")
+        or su.get("command")
+        or su.get("path")
+        or su.get("file_path")
+        or ""
+    ).strip()
+    if len(detail) > 140:
+        detail = detail[:139].rstrip() + "…"
+
+    if "think" in step_type or "reason" in step_type or su.get("thinking_delta") or su.get("thought"):
+        thought_snippet = str(su.get("thought") or su.get("thinking_delta") or detail).strip()
+        if len(thought_snippet) > 120:
+            thought_snippet = thought_snippet[:119].rstrip() + "…"
+        return {
+            "kind": "thinking",
+            "step_type": step_type or "thinking",
+            "state": state,
+            "label": "تفكير وتحليل...",
+            "detail": thought_snippet,
+        }
+
+    if tool_name or "tool" in step_type or "command" in step_type or "file" in step_type or "search" in step_type:
+        friendly_tool = tool_name or step_type or "tool"
+        label = f"أداة: {friendly_tool}"
+        lowered_tool = friendly_tool.lower()
+        if "read" in lowered_tool or "view" in lowered_tool:
+            label = f"قراءة ملف ({friendly_tool})"
+        elif "edit" in lowered_tool or "write" in lowered_tool or "patch" in lowered_tool:
+            label = f"تعديل ملف ({friendly_tool})"
+        elif "run" in lowered_tool or "bash" in lowered_tool or "command" in lowered_tool or "exec" in lowered_tool:
+            label = f"تنفيذ أمر ({friendly_tool})"
+        elif "search" in lowered_tool or "grep" in lowered_tool or "find" in lowered_tool:
+            label = f"بحث ({friendly_tool})"
+        return {
+            "kind": "tool",
+            "step_type": step_type or "tool_call",
+            "state": state,
+            "label": label,
+            "detail": detail,
+        }
+
+    if step_type and detail:
+        return {
+            "kind": "status",
+            "step_type": step_type,
+            "state": state,
+            "label": step_type.replace("_", " "),
+            "detail": detail,
+        }
+
+    return None
 
 
 @dataclass
@@ -62,6 +149,9 @@ class ChatSession:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     last_exit_code: int | None = None
+    last_input_tokens: int = 0
+    total_tokens: int = 0
+    turn_count: int = 0
     history: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=MAX_HISTORY_EVENTS))
     subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
     current_task: asyncio.Task[None] | None = None
@@ -79,6 +169,9 @@ class ChatSession:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "last_exit_code": self.last_exit_code,
+            "last_input_tokens": self.last_input_tokens,
+            "total_tokens": self.total_tokens,
+            "turn_count": self.turn_count,
             "history_count": len(self.history),
             "subscribers": len(self.subscribers),
         }
@@ -94,6 +187,9 @@ class ChatSession:
             "model": self.model,
             "thinking_level": self.thinking_level,
             "last_exit_code": self.last_exit_code,
+            "last_input_tokens": self.last_input_tokens,
+            "total_tokens": self.total_tokens,
+            "turn_count": self.turn_count,
             "history": list(self.history),
         }
 
@@ -109,6 +205,9 @@ class ChatSession:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "last_exit_code": self.last_exit_code,
+            "last_input_tokens": self.last_input_tokens,
+            "total_tokens": self.total_tokens,
+            "turn_count": self.turn_count,
             "history": _compact_history(list(self.history)),
         }
 
@@ -141,6 +240,9 @@ class ChatSession:
             created_at=float(data.get("created_at") or time.time()),
             updated_at=float(data.get("updated_at") or time.time()),
             last_exit_code=data.get("last_exit_code"),
+            last_input_tokens=int(data.get("last_input_tokens") or 0),
+            total_tokens=int(data.get("total_tokens") or 0),
+            turn_count=int(data.get("turn_count") or 0),
             history=history_deque,
         )
 
@@ -450,9 +552,20 @@ class SessionManager:
             if session.status == "cancelled":
                 return
 
+            session.turn_count += 1
+            turn_usage = turn_meta.get("usage")
+            if isinstance(turn_usage, dict):
+                in_tok = int(turn_usage.get("input_tokens") or 0)
+                tot_tok = int(turn_usage.get("total_tokens") or 0)
+                if in_tok > 0:
+                    session.last_input_tokens = in_tok
+                elif tot_tok > 0:
+                    session.last_input_tokens = tot_tok
+                session.total_tokens += max(0, tot_tok)
+
             if self.on_turn_complete is not None:
                 with contextlib.suppress(Exception):
-                    self.on_turn_complete(session, model, thinking_level, turn_meta.get("usage"))
+                    self.on_turn_complete(session, model, thinking_level, turn_usage)
 
             session.status = "completed" if exit_code == 0 else "error"
             await self._broadcast(
@@ -463,7 +576,10 @@ class SessionManager:
                     "agy_conversation_id": session.agy_conversation_id,
                     "exit_code": exit_code,
                     "status": session.status,
-                    "usage": turn_meta.get("usage"),
+                    "usage": turn_usage,
+                    "last_input_tokens": session.last_input_tokens,
+                    "total_tokens": session.total_tokens,
+                    "turn_count": session.turn_count,
                 },
             )
             self._persist_sessions()
@@ -577,9 +693,46 @@ class SessionManager:
                                     "text": text_delta,
                                 },
                             )
+                        else:
+                            activity = _format_activity_from_step(su)
+                            if activity is not None:
+                                sig = (activity["kind"], activity["label"], activity["state"], activity["detail"])
+                                if turn_meta.get("last_activity_sig") != sig:
+                                    turn_meta["last_activity_sig"] = sig
+                                    await self._broadcast(
+                                        session,
+                                        {
+                                            "type": "activity",
+                                            "session_id": session.session_id,
+                                            **activity,
+                                        },
+                                    )
+
                         usage_obj = su.get("usage")
                         if isinstance(usage_obj, dict) and usage_obj.get("total_tokens"):
                             turn_meta["usage"] = usage_obj
+                    return
+
+                if ev_kind in {"tool_use", "tool_call", "tool_result", "thinking"}:
+                    payload_obj = event.get(ev_kind) if isinstance(event.get(ev_kind), dict) else event
+                    activity = _format_activity_from_step(
+                        {
+                            "step_type": ev_kind,
+                            **(payload_obj if isinstance(payload_obj, dict) else {}),
+                        }
+                    )
+                    if activity is not None:
+                        sig = (activity["kind"], activity["label"], activity["state"], activity["detail"])
+                        if turn_meta.get("last_activity_sig") != sig:
+                            turn_meta["last_activity_sig"] = sig
+                            await self._broadcast(
+                                session,
+                                {
+                                    "type": "activity",
+                                    "session_id": session.session_id,
+                                    **activity,
+                                },
+                            )
                     return
 
                 if ev_kind == "result":
@@ -737,7 +890,12 @@ class SessionManager:
         if session is None:
             return False
 
-        was_running = session.status == "running"
+        was_running = session.status == "running" or (
+            session.current_task is not None and not session.current_task.done()
+        )
+        if not was_running:
+            return True
+
         session.status = "cancelled"
         await self._terminate_process(session.current_process)
 
@@ -746,14 +904,81 @@ class SessionManager:
             with contextlib.suppress(asyncio.CancelledError):
                 await session.current_task
 
-        if was_running:
-            await self._broadcast(
-                session,
-                {
-                    "type": "cancelled",
-                    "session_id": session.session_id,
-                },
-            )
+        await self._broadcast(
+            session,
+            {
+                "type": "cancelled",
+                "session_id": session.session_id,
+            },
+        )
+        self._persist_sessions()
+        return True
+
+    def rename_session(self, session_id: str, title: str) -> ChatSession | None:
+        session = self._sessions.get(session_id)
+        if session is None:
+            return None
+        cleaned = " ".join(title.strip().split())
+        if not cleaned:
+            raise ValueError("Session title cannot be empty.")
+        if len(cleaned) > 120:
+            cleaned = cleaned[:119].rstrip() + "…"
+        session.title = cleaned
+        session.updated_at = time.time()
+        self._persist_sessions()
+        return session
+
+    async def compact_session(self, session_id: str) -> dict[str, Any]:
+        """Run official `agy conversations compact --yes <conv_id>` for an idle session."""
+        session = self._sessions.get(session_id)
+        if session is None:
+            raise KeyError(f"Session '{session_id}' not found.")
+        if session.status == "running" and session.current_task and not session.current_task.done():
+            raise RuntimeError("Cannot compact a session while a task is actively running.")
+        if not session.agy_conversation_id:
+            raise ValueError("Session does not have an Antigravity conversation ID yet.")
+
+        proc = await asyncio.create_subprocess_exec(
+            self.agy_bin,
+            "conversations",
+            "compact",
+            "--yes",
+            session.agy_conversation_id,
+            cwd=str(session.workspace),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise RuntimeError("Compaction timed out after 30s.")
+
+        out_text = (stdout_b.decode("utf-8", errors="replace") + "\n" + stderr_b.decode("utf-8", errors="replace")).strip()
+        if proc.returncode != 0:
+            raise RuntimeError(out_text or f"agy compact failed with exit code {proc.returncode}")
+
+        # Reduce tracked context size estimate after successful compaction
+        session.last_input_tokens = min(session.last_input_tokens, max(0, session.last_input_tokens // 4))
+        session.updated_at = time.time()
+        self._persist_sessions()
+        return {
+            "compacted": True,
+            "session_id": session.session_id,
+            "agy_conversation_id": session.agy_conversation_id,
+            "last_input_tokens": session.last_input_tokens,
+            "output": out_text,
+        }
+
+    async def delete_session(self, session_id: str) -> bool:
+        session = self._sessions.get(session_id)
+        if session is None:
+            return False
+        if session.status == "running" or (session.current_task and not session.current_task.done()):
+            await self.cancel_session(session_id)
+        self._sessions.pop(session_id, None)
         self._persist_sessions()
         return True
 

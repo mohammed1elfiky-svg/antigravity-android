@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 from dataclasses import dataclass
@@ -35,6 +36,32 @@ def _detect_git_branch(path: Path) -> tuple[bool, str | None]:
         return True, None
 
 
+async def _detect_git_branch_async(path: Path) -> tuple[bool, str | None]:
+    if not (path / ".git").exists():
+        return False, None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            "rev-parse",
+            "--abbrev-ref",
+            "HEAD",
+            cwd=str(path),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return True, None
+        branch = stdout_b.decode("utf-8", errors="replace").strip() if proc.returncode == 0 else None
+        return True, branch or None
+    except (FileNotFoundError, OSError):
+        return True, None
+
+
 def list_allowed_workspaces(allowed: list[Path]) -> list[WorkspaceInfo]:
     """Return metadata for each configured directory in ALLOWED_WORKSPACES."""
     results: list[WorkspaceInfo] = []
@@ -60,6 +87,33 @@ def list_allowed_workspaces(allowed: list[Path]) -> list[WorkspaceInfo]:
         )
 
     return results
+
+
+async def list_allowed_workspaces_async(allowed: list[Path]) -> list[WorkspaceInfo]:
+    """Non-blocking async variant for FastAPI routes so git probes never block the event loop."""
+    deduped: list[Path] = []
+    seen: set[str] = set()
+
+    for raw_path in allowed:
+        resolved = raw_path.expanduser().resolve()
+        key = str(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(resolved)
+
+    async def _inspect(resolved: Path) -> WorkspaceInfo:
+        exists = resolved.is_dir() and os.access(resolved, os.R_OK)
+        is_git, branch = await _detect_git_branch_async(resolved) if exists else (False, None)
+        return WorkspaceInfo(
+            name=resolved.name or str(resolved),
+            path=str(resolved),
+            exists=exists,
+            is_git_repo=is_git,
+            git_branch=branch,
+        )
+
+    return list(await asyncio.gather(*(_inspect(p) for p in deduped)))
 
 
 def validate_workspace_path(requested: str | None, allowed: list[Path]) -> Path:

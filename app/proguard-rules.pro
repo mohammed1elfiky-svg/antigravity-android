@@ -1,4 +1,4 @@
--keepattributes *Annotation*, InnerClasses
+-keepattributes *Annotation*, InnerClasses, Signature
 -dontnote kotlinx.serialization.AnnotationsKt
 -keepclassmembers class kotlinx.serialization.json.** {
     *** Companion;
@@ -13,3 +13,6 @@
 -keepclasseswithmembers class com.antigravity.launcher.data.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn com.google.android.gms.**

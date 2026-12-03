@@ -5,22 +5,40 @@ import kotlinx.serialization.Serializable
 import java.util.UUID
 
 @Serializable
-data class ProjectShortcut(
-    val id: String = UUID.randomUUID().toString(),
-    val title: String,
-    val url: String,
-    val note: String = "",
-    val pinned: Boolean = true,
-    val colorIndex: Int = 0
-)
-
-@Serializable
 data class PromptTemplate(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
     val category: String,
-    val content: String
+    val content: String,
+    val isFavorite: Boolean = false,
+    val usageCount: Int = 0
 )
+
+object PromptVariableHelper {
+    private val VAR_REGEX = Regex("""\{\{([^{}]+)\}\}|\[([^\[\]\n]{2,48})\]""")
+
+    fun extractPlaceholders(content: String): List<String> {
+        val seen = LinkedHashSet<String>()
+        for (match in VAR_REGEX.findAll(content)) {
+            val raw = (match.groupValues[1].ifBlank { match.groupValues[2] }).trim()
+            if (raw.isNotEmpty()) seen.add(raw)
+        }
+        return seen.toList()
+    }
+
+    fun applyValues(content: String, values: Map<String, String>): String {
+        var result = content
+        for ((key, value) in values) {
+            val cleaned = value.trim()
+            if (cleaned.isNotEmpty()) {
+                result = result
+                    .replace("{{$key}}", cleaned)
+                    .replace("[$key]", cleaned)
+            }
+        }
+        return result
+    }
+}
 
 data class SlashCommandItem(
     val command: String,
@@ -37,26 +55,30 @@ data class AppSettings(
     val selectedModel: String = "",
     val selectedThinkingLevel: String = "high",
     val defaultUrl: String = DEFAULT_ANTIGRAVITY_URL,
-    val autoLaunchOnStart: Boolean = false,
-    val slashCopyAndOpen: Boolean = true,
     val keepScreenOn: Boolean = true,
+    val notificationsEnabled: Boolean = true,
+    val chatFontScale: Float = 1.0f,
+    val showSlashBar: Boolean = true,
+    val showLiveActivity: Boolean = true,
+    val ecoMode: Boolean = false,
+    val contextWarnTokens: Int = 60_000,
     val preferredBrowserPackage: String = ""
 ) {
     val isServerConfigured: Boolean
         get() = serverHost.isNotBlank() && authToken.isNotBlank() && serverPort in 1..65535
 }
 
-data class BrowserOption(
-    val packageName: String,
-    val label: String
-)
-
 @Serializable
 data class AppBackupData(
-    val version: Int = 2,
+    val version: Int = 3,
     val settings: AppSettings = AppSettings(),
-    val shortcuts: List<ProjectShortcut> = emptyList(),
     val prompts: List<PromptTemplate> = emptyList()
+)
+
+data class PairingConfig(
+    val host: String,
+    val port: Int,
+    val token: String
 )
 
 // --- Server Bridge API DTOs ---
@@ -107,6 +129,9 @@ data class SessionSummaryDto(
     @SerialName("created_at") val createdAt: Double = 0.0,
     @SerialName("updated_at") val updatedAt: Double = 0.0,
     @SerialName("last_exit_code") val lastExitCode: Int? = null,
+    @SerialName("last_input_tokens") val lastInputTokens: Int = 0,
+    @SerialName("total_tokens") val totalTokens: Int = 0,
+    @SerialName("turn_count") val turnCount: Int = 0,
     @SerialName("history_count") val historyCount: Int = 0
 )
 
@@ -114,6 +139,35 @@ data class SessionSummaryDto(
 data class SessionsResponse(
     val workspace: String? = null,
     val sessions: List<SessionSummaryDto> = emptyList()
+)
+
+@Serializable
+data class SessionRenameRequest(
+    val title: String
+)
+
+@Serializable
+data class UploadFileRequest(
+    val filename: String,
+    @SerialName("mime_type") val mimeType: String? = null,
+    @SerialName("content_base64") val contentBase64: String,
+    val workspace: String? = null
+)
+
+@Serializable
+data class UploadFileResponse(
+    val path: String,
+    val filename: String,
+    @SerialName("size_bytes") val sizeBytes: Int = 0,
+    @SerialName("mime_type") val mimeType: String = ""
+)
+
+@Serializable
+data class CompactSessionResponse(
+    val compacted: Boolean = false,
+    @SerialName("session_id") val sessionId: String = "",
+    @SerialName("last_input_tokens") val lastInputTokens: Int = 0,
+    val output: String = ""
 )
 
 @Serializable
@@ -234,7 +288,66 @@ data class McpUpsertRequest(
     val args: List<String>? = null,
     val env: Map<String, String>? = null,
     val url: String? = null,
+    val disabled: Boolean? = null,
     @SerialName("github_token") val githubToken: String? = null
+)
+
+@Serializable
+data class McpPatchRequest(
+    val command: String? = null,
+    val args: List<String>? = null,
+    val env: Map<String, String>? = null,
+    val url: String? = null,
+    val disabled: Boolean? = null
+)
+
+// --- Antigravity Skills DTOs ---
+
+@Serializable
+data class SkillDto(
+    val name: String,
+    @SerialName("folder_name") val folderName: String = "",
+    val description: String = "",
+    val content: String = "",
+    val scope: String = "global",
+    val enabled: Boolean = true,
+    val path: String = "",
+    @SerialName("updated_at") val updatedAt: Double = 0.0
+)
+
+@Serializable
+data class SkillTemplateDto(
+    val name: String,
+    val title: String = "",
+    val description: String = "",
+    val content: String = ""
+)
+
+@Serializable
+data class SkillsListResponse(
+    @SerialName("global_skills_dir") val globalSkillsDir: String = "",
+    @SerialName("workspace_skills_dir") val workspaceSkillsDir: String? = null,
+    val skills: List<SkillDto> = emptyList(),
+    val templates: Map<String, SkillTemplateDto> = emptyMap()
+)
+
+@Serializable
+data class SkillUpsertRequest(
+    val name: String? = null,
+    val template: String? = null,
+    val description: String? = null,
+    val content: String? = null,
+    val scope: String = "global",
+    val workspace: String? = null,
+    val enabled: Boolean = true
+)
+
+@Serializable
+data class SkillPatchRequest(
+    val description: String? = null,
+    val content: String? = null,
+    val enabled: Boolean? = null,
+    val workspace: String? = null
 )
 
 // --- Native Chat UI Models ---
@@ -249,7 +362,16 @@ data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
     val role: ChatRole,
     val text: String,
+    val stream: String = "stdout",
     val isError: Boolean = false
+)
+
+data class LiveActivityItem(
+    val id: String = UUID.randomUUID().toString(),
+    val kind: String = "tool",
+    val label: String,
+    val detail: String = "",
+    val state: String = "active"
 )
 
 enum class ConnectionState {
@@ -283,17 +405,11 @@ object DefaultData {
             command = "/grill-me ",
             title = "نقاش وتدقيق",
             description = "يسألك أسئلة تفاعلية لحسم قرارات التصميم قبل البدء"
-        )
-    )
-
-    val defaultShortcuts: List<ProjectShortcut> = listOf(
-        ProjectShortcut(
-            id = "shortcut-main",
-            title = "Antigravity الرئيسية",
-            url = DEFAULT_ANTIGRAVITY_URL,
-            note = "الصفحة الرئيسية لبدء المحادثات والمشاريع",
-            pinned = true,
-            colorIndex = 0
+        ),
+        SlashCommandItem(
+            command = "/compact ",
+            title = "ضغط السياق",
+            description = "يختصر تاريخ المحادثة لتخفيف استهلاك التوكنز"
         )
     )
 
@@ -327,6 +443,30 @@ object DefaultData {
             title = "حالة Git وآخر التغييرات",
             category = "Git",
             content = "اعرض لي git status وآخر 5 commits مع ملخص مختصر للتغييرات الحالية."
+        ),
+        PromptTemplate(
+            id = "prompt-tests",
+            title = "كتابة اختبارات تلقائية (Unit Tests)",
+            category = "اختبارات",
+            content = "اكتب اختبارات وحدة شاملة للملف أو الميزة: [اسم الملف أو الميزة] مع تغطية الحالات الحدية، ثم شغّل الاختبارات وتأكد من نجاحها."
+        ),
+        PromptTemplate(
+            id = "prompt-security",
+            title = "فحص الأمان والأداء",
+            category = "مراجعة",
+            content = "افحص [اسم المجلد أو الملف] بحثاً عن ثغرات أمنية أو مشاكل أداء أو تسرب موارد، ورتب النتائج حسب الأولوية مع الحلول المقترحة."
+        ),
+        PromptTemplate(
+            id = "prompt-explain",
+            title = "شرح ملف أو معمارية",
+            category = "تطوير",
+            content = "اشرح لي بشكل مبسط ومنظم كيف يعمل [اسم الملف أو الميزة] وما هي أهم الدوال والعلاقات فيه."
+        ),
+        PromptTemplate(
+            id = "prompt-commit",
+            title = "تجهيز Commit احترافي",
+            category = "Git",
+            content = "راجع git diff الحالي واقترح رسالة commit احترافية بصيغة Conventional Commits مع ملخص التعديلات ثم نفّذ الـ commit بعد تأكيدي."
         )
     )
 }

@@ -1,5 +1,6 @@
 package com.antigravity.launcher.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -26,18 +27,25 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddComment
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.DataUsage
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Eco
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Summarize
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
@@ -47,23 +55,23 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,44 +83,60 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.antigravity.launcher.data.AgyModelFamilyDto
+import com.antigravity.launcher.data.AttachmentHelper
 import com.antigravity.launcher.data.ChatMessage
 import com.antigravity.launcher.data.ChatRole
 import com.antigravity.launcher.data.ConnectionState
 import com.antigravity.launcher.data.DefaultData
-import com.antigravity.launcher.data.QuotaBucketDto
-import com.antigravity.launcher.data.SessionSummaryDto
-import com.antigravity.launcher.data.UsageResponse
 import com.antigravity.launcher.data.WorkspaceDto
 import com.antigravity.launcher.ui.MainUiState
+import com.antigravity.launcher.ui.components.LiveActivityCard
+import com.antigravity.launcher.ui.components.MarkdownContent
+import com.antigravity.launcher.ui.components.SessionsPickerDialog
 import com.antigravity.launcher.ui.theme.CosmicColors
-import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 @Composable
 fun ChatScreen(
     uiState: MainUiState,
+    isImeVisible: Boolean,
     onDraftChange: (String) -> Unit,
     onInsertSlashCommand: (String) -> Unit,
+    onPickImage: () -> Unit,
+    onPickFile: () -> Unit,
+    onRemoveAttachment: (String) -> Unit,
+    onCompactSession: (String?) -> Unit,
+    onSmartHandoff: () -> Unit,
     onSend: () -> Unit,
     onCancelTask: () -> Unit,
     onSelectWorkspace: (String) -> Unit,
     onSelectModel: (String) -> Unit,
     onSelectThinkingLevel: (String) -> Unit,
-    onRefreshUsage: () -> Unit,
     onNewSession: () -> Unit,
     onAttachSession: (String) -> Unit,
+    onRenameSession: (String, String) -> Unit,
+    onDeleteSession: (String) -> Unit,
     onReconnect: () -> Unit,
     onOpenSettings: () -> Unit,
     onCopyMessage: (String) -> Unit
 ) {
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     var showWorkspaceMenu by remember { mutableStateOf(false) }
     var showModelMenu by remember { mutableStateOf(false) }
     var showThinkingMenu by remember { mutableStateOf(false) }
+    var showAttachMenu by remember { mutableStateOf(false) }
     var showSessionsDialog by remember { mutableStateOf(false) }
-    var showUsageDialog by remember { mutableStateOf(false) }
+    var dismissedContextWarningForSession by remember { mutableStateOf<String?>(null) }
 
     val isRunning = uiState.currentSessionStatus == "running"
     val isConnected = uiState.connectionState == ConnectionState.CONNECTED
+    val fontScale = uiState.settings.chatFontScale
+    val otherRunningCount = uiState.sessions.count { it.status == "running" && it.sessionId != uiState.currentSessionId }
+    val showContextWarning = uiState.currentSessionId != null &&
+        dismissedContextWarningForSession != uiState.currentSessionId &&
+        !isRunning &&
+        (uiState.currentSessionInputTokens >= uiState.settings.contextWarnTokens || uiState.currentSessionTurnCount >= 16)
 
     val activeWorkspace = uiState.workspaces.firstOrNull { it.path == uiState.settings.selectedWorkspace }
         ?: uiState.workspaces.firstOrNull()
@@ -129,15 +153,34 @@ fun ChatScreen(
         ?: uiState.thinkingLevels.ifEmpty { listOf("low", "medium", "high", "xhigh", "max") }
     val activeThinkingLevel = uiState.settings.selectedThinkingLevel.ifBlank { "high" }
 
-    // Auto-scroll smoothly as streaming chunks arrive
-    LaunchedEffect(uiState.messages.size, uiState.messages.lastOrNull()?.text?.length) {
-        if (uiState.messages.isNotEmpty()) {
-            listState.animateScrollToItem(uiState.messages.lastIndex)
+    // Smart Auto-Scroll: only scroll automatically if user is already near the bottom
+    val isNearBottom by remember {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val total = layout.totalItemsCount
+            if (total <= 1) {
+                true
+            } else {
+                val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
+                lastVisible >= total - 2
+            }
+        }
+    }
+
+    LaunchedEffect(
+        uiState.messages.size,
+        uiState.messages.lastOrNull()?.text?.length,
+        uiState.liveActivities.size,
+        isImeVisible
+    ) {
+        val totalItems = listState.layoutInfo.totalItemsCount
+        if (totalItems > 0 && isNearBottom) {
+            listState.animateScrollToItem(totalItems - 1)
         }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 1. Connection, Quota, Workspace, Model & Thinking Header Bar
+        // 1. Connection, Workspace, Model & Thinking Header Bar (Quota moved to Settings only)
         Surface(
             color = CosmicColors.Surface,
             tonalElevation = 2.dp,
@@ -162,19 +205,51 @@ fun ChatScreen(
                     )
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(
-                            onClick = { showSessionsDialog = true },
-                            enabled = uiState.sessions.isNotEmpty()
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.History,
-                                contentDescription = "محادثات المشروع",
-                                tint = if (uiState.sessions.isNotEmpty()) {
-                                    CosmicColors.Secondary
-                                } else {
-                                    CosmicColors.TextSecondary.copy(alpha = 0.4f)
+                        if (uiState.settings.ecoMode) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = CosmicColors.Success.copy(alpha = 0.16f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Eco,
+                                        contentDescription = "وضع التوفير",
+                                        tint = CosmicColors.Success,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text("Eco", fontSize = 10.sp, color = CosmicColors.Success)
                                 }
-                            )
+                            }
+                        }
+                        Box {
+                            IconButton(
+                                onClick = { showSessionsDialog = true },
+                                enabled = uiState.sessions.isNotEmpty()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.History,
+                                    contentDescription = "محادثات المشروع",
+                                    tint = if (uiState.sessions.isNotEmpty()) {
+                                        CosmicColors.Secondary
+                                    } else {
+                                        CosmicColors.TextSecondary.copy(alpha = 0.4f)
+                                    }
+                                )
+                            }
+                            if (otherRunningCount > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 8.dp, end = 8.dp)
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(CosmicColors.Warning)
+                                )
+                            }
                         }
                         IconButton(onClick = onNewSession) {
                             Icon(
@@ -191,16 +266,6 @@ fun ChatScreen(
                             )
                         }
                     }
-                }
-
-                // Compact Usage Quota Strip (5-Hour + Weekly)
-                if (uiState.settings.isServerConfigured && uiState.usage != null) {
-                    CompactUsageStrip(
-                        usage = uiState.usage,
-                        isLoading = uiState.usageLoading,
-                        onOpenDetails = { showUsageDialog = true },
-                        onRefresh = onRefreshUsage
-                    )
                 }
 
                 // Workspace Selector Row
@@ -306,7 +371,6 @@ fun ChatScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // Model Picker
                         Box(modifier = Modifier.weight(1f)) {
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
@@ -397,7 +461,6 @@ fun ChatScreen(
                             }
                         }
 
-                        // Thinking Level Picker
                         Box {
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
@@ -467,6 +530,52 @@ fun ChatScreen(
                         }
                     }
                 }
+
+                // Quick Multi-Chat Switcher Pills (when project has 2+ sessions and keyboard is hidden)
+                if (!isImeVisible && uiState.sessions.size >= 2) {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(uiState.sessions.take(8), key = { it.sessionId }) { sess ->
+                            val selected = sess.sessionId == uiState.currentSessionId
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) CosmicColors.Primary.copy(alpha = 0.25f) else CosmicColors.Background,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) CosmicColors.Primary else CosmicColors.Border
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onAttachSession(sess.sessionId) }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    if (sess.status == "running") {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(CosmicColors.Warning)
+                                        )
+                                    }
+                                    Text(
+                                        text = sess.title.ifBlank { "#${sess.sessionId.take(5)}" },
+                                        fontSize = 11.sp,
+                                        color = if (selected) CosmicColors.Secondary else CosmicColors.TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 120.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -478,7 +587,7 @@ fun ChatScreen(
         ) {
             if (!uiState.settings.isServerConfigured) {
                 UnconfiguredOnboarding(onOpenSettings = onOpenSettings)
-            } else if (uiState.messages.isEmpty()) {
+            } else if (uiState.messages.isEmpty() && uiState.liveActivities.isEmpty()) {
                 EmptyChatPlaceholder(
                     isConnected = isConnected,
                     workspaceName = activeWorkspace?.name,
@@ -497,12 +606,23 @@ fun ChatScreen(
                     items(uiState.messages, key = { it.id }) { msg ->
                         ChatBubble(
                             message = msg,
-                            onCopy = { onCopyMessage(msg.text) }
+                            fontScale = fontScale,
+                            onCopy = { onCopyMessage(msg.text) },
+                            onCopyCode = onCopyMessage
                         )
                     }
 
+                    if (uiState.settings.showLiveActivity && uiState.liveActivities.isNotEmpty()) {
+                        item(key = "live-activity-card") {
+                            LiveActivityCard(
+                                activities = uiState.liveActivities,
+                                isRunning = isRunning
+                            )
+                        }
+                    }
+
                     if (isRunning) {
-                        item {
+                        item(key = "running-indicator") {
                             Row(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -522,33 +642,190 @@ fun ChatScreen(
                         }
                     }
                 }
+
+                // Floating Jump-to-Bottom button when user scrolls up to read history
+                AnimatedVisibility(
+                    visible = !isNearBottom && uiState.messages.isNotEmpty(),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp)
+                ) {
+                    SmallFloatingActionButton(
+                        onClick = {
+                            scope.launch {
+                                val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                listState.animateScrollToItem(target)
+                            }
+                        },
+                        containerColor = CosmicColors.SurfaceElevated,
+                        contentColor = CosmicColors.Secondary
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ArrowDownward,
+                            contentDescription = "الانتقال للأسفل"
+                        )
+                    }
+                }
             }
         }
 
-        // 3. Slash Commands Strip
-        LazyRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(CosmicColors.Background)
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            items(DefaultData.slashCommands, key = { it.command }) { cmd ->
-                AssistChip(
-                    onClick = { onInsertSlashCommand(cmd.command) },
-                    label = {
+        // 2.5 Smart Context Bloat Warning Banner (Token-Saver)
+        if (showContextWarning) {
+            val isHigh = uiState.currentSessionInputTokens >= uiState.settings.contextWarnTokens * 2
+            val tokText = if (uiState.currentSessionInputTokens >= 1000) {
+                "${uiState.currentSessionInputTokens / 1000}K توكن"
+            } else {
+                "${uiState.currentSessionTurnCount} رسالة"
+            }
+            Surface(
+                color = if (isHigh) CosmicColors.Danger.copy(alpha = 0.14f) else CosmicColors.Warning.copy(alpha = 0.14f),
+                border = BorderStroke(
+                    1.dp,
+                    if (isHigh) CosmicColors.Danger.copy(alpha = 0.5f) else CosmicColors.Warning.copy(alpha = 0.5f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
                         Text(
-                            text = cmd.command.trim(),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp
+                            text = "السياق أصبح كبيراً ($tokText) — اختصره لتوفير الحصة",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isHigh) CosmicColors.Danger else CosmicColors.Warning,
+                            modifier = Modifier.weight(1f)
                         )
-                    },
-                    colors = AssistChipDefaults.assistChipColors(
-                        containerColor = CosmicColors.Surface,
-                        labelColor = CosmicColors.Secondary
-                    ),
-                    border = BorderStroke(1.dp, CosmicColors.Border)
-                )
+                        IconButton(
+                            onClick = { dismissedContextWarningForSession = uiState.currentSessionId },
+                            modifier = Modifier.size(22.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "إخفاء",
+                                tint = CosmicColors.TextSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { onCompactSession(uiState.currentSessionId) },
+                            enabled = !uiState.isCompactingSession,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Compress, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(if (uiState.isCompactingSession) "جارٍ الضغط..." else "ضغط (/compact)", fontSize = 11.sp)
+                        }
+                        Button(
+                            onClick = onSmartHandoff,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Summarize, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("تلخيص + محادثة جديدة", fontSize = 11.sp, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Slash Commands Strip (toggleable in Settings)
+        if (uiState.settings.showSlashBar) {
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(CosmicColors.Background)
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(DefaultData.slashCommands, key = { it.command }) { cmd ->
+                    AssistChip(
+                        onClick = { onInsertSlashCommand(cmd.command) },
+                        label = {
+                            Text(
+                                text = cmd.command.trim(),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp
+                            )
+                        },
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = CosmicColors.Surface,
+                            labelColor = CosmicColors.Secondary
+                        ),
+                        border = BorderStroke(1.dp, CosmicColors.Border)
+                    )
+                }
+            }
+        }
+
+        // 3.5 Pending Attachments Preview Strip
+        if (uiState.pendingAttachments.isNotEmpty() || uiState.isUploadingAttachments) {
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(CosmicColors.Background)
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (uiState.isUploadingAttachments) {
+                    item {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Text("جارٍ رفع المرفقات...", fontSize = 11.sp, color = CosmicColors.Secondary)
+                        }
+                    }
+                }
+                items(uiState.pendingAttachments, key = { it.id }) { att ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = CosmicColors.SurfaceVariant,
+                        border = BorderStroke(1.dp, CosmicColors.Primary.copy(alpha = 0.5f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (att.isImage) Icons.Rounded.Image else Icons.Rounded.Description,
+                                contentDescription = null,
+                                tint = CosmicColors.Secondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = "${att.filename.take(18)} • ${AttachmentHelper.formatSize(att.sizeBytes)}",
+                                fontSize = 11.sp,
+                                color = CosmicColors.TextPrimary,
+                                maxLines = 1
+                            )
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "إزالة المرفق",
+                                tint = CosmicColors.TextSecondary,
+                                modifier = Modifier
+                                    .size(15.dp)
+                                    .clickable { onRemoveAttachment(att.id) }
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -561,10 +838,45 @@ fun ChatScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                Box {
+                    IconButton(
+                        onClick = { showAttachMenu = true },
+                        enabled = isConnected && !isRunning && !uiState.isUploadingAttachments,
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AttachFile,
+                            contentDescription = "إرفاق صورة أو ملف",
+                            tint = if (isConnected) CosmicColors.Secondary else CosmicColors.TextSecondary
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = showAttachMenu,
+                        onDismissRequest = { showAttachMenu = false }
+                    ) {
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Rounded.Image, contentDescription = null, tint = CosmicColors.Secondary) },
+                            text = { Text("إرفاق صورة (مضغوطة لتوفير التوكنز)") },
+                            onClick = {
+                                showAttachMenu = false
+                                onPickImage()
+                            }
+                        )
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Rounded.Description, contentDescription = null, tint = CosmicColors.PrimaryLight) },
+                            text = { Text("إرفاق ملف (PDF / كود / نص)") },
+                            onClick = {
+                                showAttachMenu = false
+                                onPickFile()
+                            }
+                        )
+                    }
+                }
+
                 OutlinedTextField(
                     value = uiState.composerDraft,
                     onValueChange = onDraftChange,
@@ -599,7 +911,8 @@ fun ChatScreen(
                 } else {
                     FilledIconButton(
                         onClick = onSend,
-                        enabled = isConnected && uiState.composerDraft.isNotBlank(),
+                        enabled = isConnected && !uiState.isUploadingAttachments &&
+                            (uiState.composerDraft.isNotBlank() || uiState.pendingAttachments.isNotEmpty()),
                         colors = IconButtonDefaults.filledIconButtonColors(
                             containerColor = CosmicColors.Primary,
                             contentColor = Color.White,
@@ -628,16 +941,10 @@ fun ChatScreen(
             onSelect = { sid ->
                 showSessionsDialog = false
                 onAttachSession(sid)
-            }
-        )
-    }
-
-    if (showUsageDialog && uiState.usage != null) {
-        UsageDetailsDialog(
-            usage = uiState.usage,
-            isLoading = uiState.usageLoading,
-            onRefresh = onRefreshUsage,
-            onDismiss = { showUsageDialog = false }
+            },
+            onCompactSession = { sid -> onCompactSession(sid) },
+            onRenameSession = onRenameSession,
+            onDeleteSession = onDeleteSession
         )
     }
 }
@@ -658,260 +965,6 @@ private fun thinkingLevelArabicHint(level: String): String = when (level.lowerca
     "xhigh" -> "عميق جداً"
     "max" -> "أقصى تفكير"
     else -> ""
-}
-
-private fun quotaColor(remainingPercent: Double): Color = when {
-    remainingPercent >= 50.0 -> CosmicColors.Success
-    remainingPercent >= 20.0 -> CosmicColors.Warning
-    else -> CosmicColors.Danger
-}
-
-@Composable
-private fun CompactUsageStrip(
-    usage: UsageResponse,
-    isLoading: Boolean,
-    onOpenDetails: () -> Unit,
-    onRefresh: () -> Unit
-) {
-    val summary = usage.summary
-    Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = CosmicColors.Background.copy(alpha = 0.75f),
-        border = BorderStroke(1.dp, CosmicColors.Border.copy(alpha = 0.7f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .clickable { onOpenDetails() }
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.DataUsage,
-                contentDescription = null,
-                tint = CosmicColors.Secondary,
-                modifier = Modifier.size(15.dp)
-            )
-
-            if (usage.isLiveQuota && summary != null) {
-                val fiveH = summary.fiveHourRemainingPercent ?: 100.0
-                val weekly = summary.weeklyRemainingPercent ?: 100.0
-
-                UsageMiniPill(
-                    label = "5س",
-                    percent = fiveH,
-                    modifier = Modifier.weight(1f)
-                )
-                UsageMiniPill(
-                    label = "أسبوعي",
-                    percent = weekly,
-                    modifier = Modifier.weight(1f)
-                )
-            } else {
-                val fiveReq = usage.localTracking.fiveHourWindow.requests
-                val weekReq = usage.localTracking.weeklyWindow.requests
-                Text(
-                    text = "تتبع محلي • 5س: $fiveReq طلب • أسبوعي: $weekReq طلب",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = CosmicColors.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            if (isLoading) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(14.dp),
-                    strokeWidth = 1.8.dp,
-                    color = CosmicColors.Secondary
-                )
-            } else {
-                Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = "تحديث الحصة",
-                    tint = CosmicColors.TextSecondary,
-                    modifier = Modifier
-                        .size(16.dp)
-                        .clickable { onRefresh() }
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun UsageMiniPill(
-    label: String,
-    percent: Double,
-    modifier: Modifier = Modifier
-) {
-    val color = quotaColor(percent)
-    Row(
-        modifier = modifier,
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp)
-    ) {
-        Text(
-            text = "$label:",
-            fontSize = 11.sp,
-            color = CosmicColors.TextSecondary
-        )
-        Text(
-            text = "${percent.roundToInt()}%",
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            color = color
-        )
-        LinearProgressIndicator(
-            progress = { (percent / 100.0).toFloat().coerceIn(0f, 1f) },
-            color = color,
-            trackColor = CosmicColors.SurfaceVariant,
-            modifier = Modifier
-                .weight(1f)
-                .height(5.dp)
-                .clip(RoundedCornerShape(3.dp))
-        )
-    }
-}
-
-@Composable
-private fun UsageDetailsDialog(
-    usage: UsageResponse,
-    isLoading: Boolean,
-    onRefresh: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = CosmicColors.Surface,
-        title = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("حصة الاستخدام (Quota)")
-                if (isLoading) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                }
-            }
-        },
-        text = {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (usage.isLiveQuota && usage.groups.isNotEmpty()) {
-                    items(usage.groups) { group ->
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = CosmicColors.SurfaceVariant),
-                            border = BorderStroke(1.dp, CosmicColors.Border),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = group.name,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = CosmicColors.Secondary
-                                )
-                                group.fiveHour?.let { bucket ->
-                                    QuotaBucketRow(title = "حد الـ 5 ساعات (متبقي)", bucket = bucket)
-                                }
-                                group.weekly?.let { bucket ->
-                                    QuotaBucketRow(title = "الحد الأسبوعي (متبقي)", bucket = bucket)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = CosmicColors.SurfaceVariant),
-                        border = BorderStroke(1.dp, CosmicColors.Border),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Text(
-                                text = "تتبع الجسر المحلي (الطلبات والتوكنز)",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = CosmicColors.TextPrimary
-                            )
-                            val w5 = usage.localTracking.fiveHourWindow
-                            val ww = usage.localTracking.weeklyWindow
-                            Text(
-                                text = "آخر 5 ساعات: ${w5.requests} طلب • ${w5.totalTokens} توكن",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = CosmicColors.TextSecondary
-                            )
-                            Text(
-                                text = "آخر 7 أيام: ${ww.requests} طلب • ${ww.totalTokens} توكن",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = CosmicColors.TextSecondary
-                            )
-                            if (usage.note.isNotBlank()) {
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = usage.note,
-                                    fontSize = 11.sp,
-                                    color = CosmicColors.TextSecondary
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onRefresh) { Text("تحديث الآن") }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("إغلاق") }
-        }
-    )
-}
-
-@Composable
-private fun QuotaBucketRow(title: String, bucket: QuotaBucketDto) {
-    val color = quotaColor(bucket.remainingPercent)
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(text = title, style = MaterialTheme.typography.bodySmall, color = CosmicColors.TextPrimary)
-            Text(
-                text = "${bucket.remainingPercent.roundToInt()}%",
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                fontSize = 12.sp,
-                color = color
-            )
-        }
-        LinearProgressIndicator(
-            progress = { bucket.remainingFraction.toFloat().coerceIn(0f, 1f) },
-            color = color,
-            trackColor = CosmicColors.Background,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(6.dp)
-                .clip(RoundedCornerShape(3.dp))
-        )
-        if (!bucket.resetTime.isNullOrBlank()) {
-            Text(
-                text = "التجديد: ${bucket.resetTime.replace("T", " ").removeSuffix("Z")} UTC",
-                fontSize = 11.sp,
-                color = CosmicColors.TextSecondary
-            )
-        }
-    }
 }
 
 @Composable
@@ -953,7 +1006,9 @@ private fun ConnectionBadge(
 @Composable
 private fun ChatBubble(
     message: ChatMessage,
-    onCopy: () -> Unit
+    fontScale: Float,
+    onCopy: () -> Unit,
+    onCopyCode: (String) -> Unit
 ) {
     when (message.role) {
         ChatRole.USER -> {
@@ -974,7 +1029,10 @@ private fun ChatBubble(
                     SelectionContainer {
                         Text(
                             text = message.text,
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontSize = (14f * fontScale).sp,
+                                lineHeight = (22f * fontScale).sp
+                            ),
                             color = Color.White,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                         )
@@ -984,10 +1042,16 @@ private fun ChatBubble(
         }
 
         ChatRole.AGENT -> {
+            val isStderr = message.stream == "stderr" || message.isError
             Card(
                 shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = CosmicColors.Surface),
-                border = BorderStroke(1.dp, CosmicColors.Border),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isStderr) CosmicColors.Danger.copy(alpha = 0.1f) else CosmicColors.Surface
+                ),
+                border = BorderStroke(
+                    1.dp,
+                    if (isStderr) CosmicColors.Danger.copy(alpha = 0.45f) else CosmicColors.Border
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
@@ -1001,15 +1065,15 @@ private fun ChatBubble(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Terminal,
+                                imageVector = if (isStderr) Icons.Rounded.WarningAmber else Icons.Rounded.Terminal,
                                 contentDescription = null,
-                                tint = CosmicColors.Secondary,
+                                tint = if (isStderr) CosmicColors.Warning else CosmicColors.Secondary,
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = "Antigravity",
+                                text = if (isStderr) "مخرجات النظام (stderr)" else "Antigravity",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = CosmicColors.Secondary
+                                color = if (isStderr) CosmicColors.Warning else CosmicColors.Secondary
                             )
                         }
                         IconButton(
@@ -1027,15 +1091,23 @@ private fun ChatBubble(
 
                     Spacer(modifier = Modifier.height(6.dp))
 
-                    SelectionContainer {
-                        Text(
+                    if (isStderr) {
+                        SelectionContainer {
+                            Text(
+                                text = message.text,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                    lineHeight = 18.sp
+                                ),
+                                color = CosmicColors.TextPrimary
+                            )
+                        }
+                    } else {
+                        MarkdownContent(
                             text = message.text,
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 13.sp,
-                                lineHeight = 20.sp
-                            ),
-                            color = CosmicColors.TextPrimary
+                            fontScale = fontScale,
+                            onCopyCode = onCopyCode
                         )
                     }
                 }
@@ -1085,7 +1157,7 @@ private fun UnconfiguredOnboarding(onOpenSettings: () -> Unit) {
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "تطبيق أندرويد أصلي (بدون متصفح) يتصل بسيرفرك اللينكس عبر Tailscale.\nشغّل server/install.sh على سيرفرك ثم أدخل عنوان 100.x.x.x و AUTH_TOKEN في الإعدادات.",
+            text = "تطبيق أندرويد أصلي (بدون متصفح) يتصل بسيرفرك اللينكس عبر Tailscale.\nشغّل server/install.sh على سيرفرك ثم امسح رمز QR أو أدخل عنوان 100.x.x.x و AUTH_TOKEN في الإعدادات.",
             style = MaterialTheme.typography.bodyMedium,
             color = CosmicColors.TextSecondary
         )
@@ -1149,109 +1221,4 @@ private fun EmptyChatPlaceholder(
             }
         }
     }
-}
-
-@Composable
-private fun SessionsPickerDialog(
-    workspaceName: String,
-    sessions: List<SessionSummaryDto>,
-    currentSessionId: String?,
-    onDismiss: () -> Unit,
-    onNewSession: () -> Unit,
-    onSelect: (String) -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = CosmicColors.Surface,
-        title = { Text("محادثات $workspaceName") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "تُعرض محادثات المشروع المختار فقط (${sessions.size})",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = CosmicColors.TextSecondary
-                )
-                HorizontalDivider(color = CosmicColors.Border)
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(sessions, key = { it.sessionId }) { session ->
-                        val isCurrent = session.sessionId == currentSessionId
-                        Card(
-                            colors = CardDefaults.cardColors(
-                                containerColor = if (isCurrent) {
-                                    CosmicColors.Primary.copy(alpha = 0.2f)
-                                } else {
-                                    CosmicColors.SurfaceVariant
-                                }
-                            ),
-                            border = BorderStroke(
-                                1.dp,
-                                if (isCurrent) CosmicColors.Primary else CosmicColors.Border
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onSelect(session.sessionId) }
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = session.title.ifBlank { "#${session.sessionId}" },
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = CosmicColors.TextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = session.status,
-                                        fontSize = 11.sp,
-                                        color = when (session.status) {
-                                            "running" -> CosmicColors.Warning
-                                            "completed" -> CosmicColors.Success
-                                            "error" -> CosmicColors.Danger
-                                            else -> CosmicColors.TextSecondary
-                                        }
-                                    )
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = "#${session.sessionId}",
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 11.sp,
-                                        color = CosmicColors.Secondary
-                                    )
-                                    if (!session.model.isNullOrBlank()) {
-                                        Text(
-                                            text = session.model,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 11.sp,
-                                            color = CosmicColors.TextSecondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onNewSession) { Text("محادثة جديدة") }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("إغلاق") }
-        }
-    )
 }

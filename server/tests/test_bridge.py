@@ -105,6 +105,10 @@ if "--version" in sys.argv:
     print("agy 2.0.0-test")
     sys.exit(0)
 
+if len(sys.argv) > 2 and sys.argv[1] == "conversations" and sys.argv[2] == "compact":
+    print("Compacted 1 conversation successfully.")
+    sys.exit(0)
+
 if len(sys.argv) > 1 and sys.argv[1] == "models":
     print("\\r⠋ Fetching available models...\\rgemini-4-neon-high\tGemini 4 Neon (High)")
     print("gemini-4-neon-low\tGemini 4 Neon (Low)")
@@ -139,6 +143,7 @@ if prompt.startswith("SLEEP:"):
 if prompt.startswith("STREAMJSON:"):
     active_conv = conv_id or "agy-conv-abc123"
     print(json.dumps({{"event": "init", "conversation_id": active_conv, "init": {{"model": model or "gemini-4-neon-high"}}}}), flush=True)
+    print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": active_conv, "step_index": 0, "state": "ACTIVE", "step_type": "tool_call", "tool_name": "read_file", "path": "server/main.py"}}}}), flush=True)
     reply = f"CONV={{active_conv}}|RESUMED={{bool(conv_id)}}|MODEL={{model}}|EFFORT={{effort}}|PROMPT={{prompt}}"
     print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": active_conv, "step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": reply}}}}), flush=True)
     print(json.dumps({{"event": "result", "result": {{"conversation_id": active_conv, "status": "SUCCESS", "response": reply, "usage": {{"input_tokens": 500, "output_tokens": 120, "thinking_tokens": 80, "cache_read_tokens": 400 if conv_id else 0, "total_tokens": 700}}}}}}), flush=True)
@@ -236,6 +241,8 @@ def test_all_http_endpoints_require_valid_bearer_token(test_env):
         ("GET", "/api/mcp"),
         ("POST", "/api/mcp"),
         ("DELETE", "/api/mcp/github"),
+        ("GET", "/api/skills"),
+        ("POST", "/api/skills"),
     ]:
         resp_missing = client.request(method, url)
         assert resp_missing.status_code == 401
@@ -602,8 +609,19 @@ def test_mcp_crud_github_template_and_automatic_backup(test_env):
     gh_data = resp_gh.json()
     assert gh_data["name"] == "github"
     assert gh_data["server"]["command"] == "npx"
-    assert gh_data["server"]["env"]["GITHUB_PERSONAL_ACCESS_TOKEN"] == "ghp_example_token_123"
+    # API response masks sensitive tokens while disk config preserves the real token
+    assert "••••" in gh_data["server"]["env"]["GITHUB_PERSONAL_ACCESS_TOKEN"]
     assert mcp_path.exists()
+    disk_cfg = json.loads(mcp_path.read_text(encoding="utf-8"))
+    assert disk_cfg["mcpServers"]["github"]["env"]["GITHUB_PERSONAL_ACCESS_TOKEN"] == "ghp_example_token_123"
+
+    # PATCH /api/mcp/github toggles disabled while preserving the real token on disk
+    resp_patch = client.patch("/api/mcp/github", headers=AUTH_HEADERS, json={"disabled": True})
+    assert resp_patch.status_code == 200
+    assert resp_patch.json()["server"]["disabled"] is True
+    disk_after_patch = json.loads(mcp_path.read_text(encoding="utf-8"))
+    assert disk_after_patch["mcpServers"]["github"]["disabled"] is True
+    assert disk_after_patch["mcpServers"]["github"]["env"]["GITHUB_PERSONAL_ACCESS_TOKEN"] == "ghp_example_token_123"
 
     resp_custom = client.post(
         "/api/mcp",
@@ -665,3 +683,215 @@ def test_ws_chat_pty_streaming_mode(tmp_path: Path):
                     assert ev["exit_code"] == 0
                     break
             assert "ECHO:pty-works" in "".join(chunks)
+
+
+def test_ws_emits_live_activity_supports_detach_and_blocks_client_extra_args(test_env):
+    client: TestClient = test_env["client"]
+    ws1: Path = test_env["ws1"]
+
+    with client.websocket_connect("/ws/chat", headers=AUTH_HEADERS) as ws:
+        ws.receive_json()  # connected
+
+        # Reject client-supplied extra_args
+        ws.send_json(
+            {
+                "type": "prompt",
+                "prompt": "test",
+                "workspace": str(ws1),
+                "extra_args": ["--dangerously-skip-permissions"],
+            }
+        )
+        err = ws.receive_json()
+        assert err["type"] == "error"
+        assert "extra_args" in err["message"]
+
+        # Stream JSON emits activity event for tool_call
+        ws.send_json({"type": "prompt", "prompt": "STREAMJSON:activity-test", "workspace": str(ws1)})
+        activities = []
+        session_id = None
+        while True:
+            ev = ws.receive_json()
+            if ev["type"] == "session_created":
+                session_id = ev["session_id"]
+            elif ev["type"] == "activity":
+                activities.append(ev)
+            elif ev["type"] == "done":
+                break
+        assert session_id is not None
+        assert len(activities) >= 1
+        assert activities[0]["kind"] == "tool"
+        assert "read_file" in activities[0]["label"]
+
+        # Explicit detach succeeds without breaking session state
+        ws.send_json({"type": "detach"})
+        detached = ws.receive_json()
+        assert detached["type"] == "detached"
+        assert detached["session_id"] == session_id
+
+
+def test_sessions_rename_delete_and_cancel_completed_session(test_env):
+    client: TestClient = test_env["client"]
+    ws1: Path = test_env["ws1"]
+
+    session_id = None
+    with client.websocket_connect("/ws/chat", headers=AUTH_HEADERS) as ws:
+        ws.receive_json()  # connected
+        ws.send_json({"type": "prompt", "prompt": "initial task", "workspace": str(ws1)})
+        while True:
+            ev = ws.receive_json()
+            if ev["type"] == "session_created":
+                session_id = ev["session_id"]
+            elif ev["type"] == "done":
+                break
+
+    assert session_id is not None
+
+    # Cancelling an already completed session must NOT overwrite its status to cancelled
+    cancel_resp = client.post(f"/api/sessions/{session_id}/cancel", headers=AUTH_HEADERS)
+    assert cancel_resp.status_code == 200
+    sessions_after_cancel = client.get("/api/sessions", params={"workspace": str(ws1)}, headers=AUTH_HEADERS).json()["sessions"]
+    assert sessions_after_cancel[0]["status"] == "completed"
+
+    # Rename session via PATCH
+    rename_resp = client.patch(
+        f"/api/sessions/{session_id}",
+        headers=AUTH_HEADERS,
+        json={"title": "مهمة تطوير الجسر"},
+    )
+    assert rename_resp.status_code == 200
+    assert rename_resp.json()["session"]["title"] == "مهمة تطوير الجسر"
+
+    # Delete session via DELETE
+    del_resp = client.delete(f"/api/sessions/{session_id}", headers=AUTH_HEADERS)
+    assert del_resp.status_code == 200
+    assert del_resp.json()["deleted"] is True
+
+    remaining = client.get("/api/sessions", params={"workspace": str(ws1)}, headers=AUTH_HEADERS).json()["sessions"]
+    assert remaining == []
+    assert client.delete(f"/api/sessions/{session_id}", headers=AUTH_HEADERS).status_code == 404
+
+
+def test_skills_crud_templates_workspace_scope_and_toggle(test_env):
+    client: TestClient = test_env["client"]
+    ws1: Path = test_env["ws1"]
+
+    # List initially empty with built-in templates
+    resp0 = client.get("/api/skills", params={"workspace": str(ws1)}, headers=AUTH_HEADERS)
+    assert resp0.status_code == 200
+    assert resp0.json()["skills"] == []
+    assert "code-review" in resp0.json()["templates"]
+
+    # Install a global skill from preset template
+    resp_tpl = client.post(
+        "/api/skills",
+        headers=AUTH_HEADERS,
+        json={"template": "code-review", "scope": "global"},
+    )
+    assert resp_tpl.status_code == 201
+    assert resp_tpl.json()["skill"]["name"] == "code-review"
+    assert resp_tpl.json()["skill"]["scope"] == "global"
+    assert resp_tpl.json()["skill"]["enabled"] is True
+
+    # Create a custom workspace-scoped skill
+    resp_ws = client.post(
+        "/api/skills",
+        headers=AUTH_HEADERS,
+        json={
+            "name": "deploy-staging",
+            "description": "Use when deploying project-alpha to staging.",
+            "content": "# Deploy Staging\n\n1. Run pytest\n2. Push tag",
+            "scope": "workspace",
+            "workspace": str(ws1),
+        },
+    )
+    assert resp_ws.status_code == 201
+    skill_file = ws1 / ".agents" / "skills" / "deploy-staging" / "SKILL.md"
+    assert skill_file.exists()
+
+    # Toggle workspace skill off -> renames to SKILL.md.disabled
+    resp_toggle = client.patch(
+        "/api/skills/workspace/deploy-staging",
+        headers=AUTH_HEADERS,
+        json={"enabled": False, "workspace": str(ws1)},
+    )
+    assert resp_toggle.status_code == 200
+    assert resp_toggle.json()["skill"]["enabled"] is False
+    assert not skill_file.exists()
+    assert (ws1 / ".agents" / "skills" / "deploy-staging" / "SKILL.md.disabled").exists()
+
+    # List returns both skills
+    listed = client.get("/api/skills", params={"workspace": str(ws1)}, headers=AUTH_HEADERS).json()["skills"]
+    assert {s["name"] for s in listed} == {"code-review", "deploy-staging"}
+
+    # Reject disallowed workspace
+    bad_ws = client.get("/api/skills", params={"workspace": "/etc"}, headers=AUTH_HEADERS)
+    assert bad_ws.status_code == 403
+
+    # Delete custom skill
+    del_resp = client.delete(
+        "/api/skills/workspace/deploy-staging",
+        params={"workspace": str(ws1)},
+        headers=AUTH_HEADERS,
+    )
+    assert del_resp.status_code == 200
+    assert del_resp.json()["deleted"] == "deploy-staging"
+    assert not (ws1 / ".agents" / "skills" / "deploy-staging").exists()
+
+
+def test_uploads_and_session_compaction_and_context_tracking(test_env):
+    import base64
+
+    client: TestClient = test_env["client"]
+    ws1: Path = test_env["ws1"]
+
+    # 1. Upload image/file into allowed workspace
+    raw_content = b"fake-png-image-bytes-12345"
+    up_resp = client.post(
+        "/api/uploads",
+        headers=AUTH_HEADERS,
+        json={
+            "filename": "../../evil screenshot!.png",
+            "mime_type": "image/png",
+            "content_base64": base64.b64encode(raw_content).decode("ascii"),
+            "workspace": str(ws1),
+        },
+    )
+    assert up_resp.status_code == 201
+    up_data = up_resp.json()
+    saved_path = Path(up_data["path"])
+    assert saved_path.exists()
+    assert saved_path.read_bytes() == raw_content
+    assert saved_path.parent == (ws1 / ".antigravity-uploads")
+    assert ".." not in up_data["filename"]
+
+    # Disallowed workspace upload -> 403
+    bad_up = client.post(
+        "/api/uploads",
+        headers=AUTH_HEADERS,
+        json={
+            "filename": "test.txt",
+            "content_base64": base64.b64encode(b"hi").decode("ascii"),
+            "workspace": "/etc",
+        },
+    )
+    assert bad_up.status_code == 403
+
+    # 2. Run STREAMJSON turn -> tracks last_input_tokens and turn_count, then compact
+    session_id = None
+    with client.websocket_connect("/ws/chat", headers=AUTH_HEADERS) as ws:
+        ws.receive_json()
+        ws.send_json({"type": "prompt", "prompt": "STREAMJSON:context-check", "workspace": str(ws1)})
+        while True:
+            ev = ws.receive_json()
+            if ev["type"] == "session_created":
+                session_id = ev["session_id"]
+            elif ev["type"] == "done":
+                assert ev["last_input_tokens"] == 500
+                assert ev["turn_count"] == 1
+                break
+
+    assert session_id is not None
+    compact_resp = client.post(f"/api/sessions/{session_id}/compact", headers=AUTH_HEADERS)
+    assert compact_resp.status_code == 200
+    assert compact_resp.json()["compacted"] is True
+    assert compact_resp.json()["last_input_tokens"] <= 125

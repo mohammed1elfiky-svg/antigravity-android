@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -18,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
@@ -33,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -42,6 +43,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -55,12 +57,14 @@ fun McpScreen(
     uiState: MainUiState,
     onRefresh: () -> Unit,
     onAddGithubMcp: (token: String) -> Unit,
-    onAddCustomMcp: (name: String, command: String?, args: List<String>?, url: String?) -> Unit,
+    onSaveCustomMcp: (name: String, command: String?, args: List<String>?, url: String?, isEdit: Boolean) -> Unit,
+    onToggleMcp: (name: String, disabled: Boolean) -> Unit,
     onDeleteMcp: (name: String) -> Unit,
     onOpenSettings: () -> Unit
 ) {
     var showGithubDialog by remember { mutableStateOf(false) }
     var showCustomDialog by remember { mutableStateOf(false) }
+    var editingServer by remember { mutableStateOf<Pair<String, McpServerEntryDto>?>(null) }
     var confirmingDelete by remember { mutableStateOf<String?>(null) }
 
     val servers = uiState.mcpResponse?.servers.orEmpty().entries.toList()
@@ -127,7 +131,7 @@ fun McpScreen(
                     }
 
                     Text(
-                        text = "أضف خادم GitHub MCP الرسمي بضغطة زر مع أخذ نسخة احتياطية (.bak) تلقائياً قبل أي تعديل.",
+                        text = "أضف خادم GitHub MCP الرسمي بضغطة زر مع أخذ نسخة احتياطية (.bak) تلقائياً وإخفاء الأسرار عند العرض.",
                         style = MaterialTheme.typography.bodySmall,
                         color = CosmicColors.TextSecondary
                     )
@@ -143,7 +147,10 @@ fun McpScreen(
                             Text("إضافة GitHub MCP")
                         }
                         OutlinedButton(
-                            onClick = { showCustomDialog = true },
+                            onClick = {
+                                editingServer = null
+                                showCustomDialog = true
+                            },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp)
                         ) {
@@ -238,6 +245,11 @@ fun McpScreen(
                 McpServerCard(
                     name = name,
                     entry = entry,
+                    onToggleEnabled = { enabled -> onToggleMcp(name, !enabled) },
+                    onEdit = {
+                        editingServer = name to entry
+                        showCustomDialog = true
+                    },
                     onDelete = { confirmingDelete = name }
                 )
             }
@@ -255,11 +267,19 @@ fun McpScreen(
     }
 
     if (showCustomDialog) {
+        val editing = editingServer
         CustomMcpDialog(
-            onDismiss = { showCustomDialog = false },
-            onConfirm = { name, cmd, args, url ->
+            initialName = editing?.first,
+            initialEntry = editing?.second,
+            onDismiss = {
                 showCustomDialog = false
-                onAddCustomMcp(name, cmd, args, url)
+                editingServer = null
+            },
+            onConfirm = { name, cmd, args, url ->
+                val isEdit = editing != null
+                showCustomDialog = false
+                editingServer = null
+                onSaveCustomMcp(name, cmd, args, url, isEdit)
             }
         )
     }
@@ -287,6 +307,8 @@ fun McpScreen(
 private fun McpServerCard(
     name: String,
     entry: McpServerEntryDto,
+    onToggleEnabled: (Boolean) -> Unit,
+    onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
     val summary = when {
@@ -299,36 +321,102 @@ private fun McpServerCard(
     Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = CosmicColors.Surface),
-        border = BorderStroke(1.dp, CosmicColors.Border),
-        modifier = Modifier.fillMaxWidth()
+        border = BorderStroke(
+            1.dp,
+            if (entry.disabled) CosmicColors.Border.copy(alpha = 0.5f) else CosmicColors.Border
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (entry.disabled) 0.68f else 1f)
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(text = name, style = MaterialTheme.typography.titleMedium)
-                Text(
-                    text = summary,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    color = CosmicColors.Secondary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = name,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (entry.disabled) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = CosmicColors.Warning.copy(alpha = 0.18f)
+                        ) {
+                            Text(
+                                text = "معطّل",
+                                fontSize = 10.sp,
+                                color = CosmicColors.Warning,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+
+                Switch(
+                    checked = !entry.disabled,
+                    onCheckedChange = onToggleEnabled
                 )
+            }
+
+            Text(
+                text = summary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                color = CosmicColors.Secondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
                 if (entry.env.isNotEmpty()) {
                     Text(
-                        text = "متغيرات البيئة: ${entry.env.keys.joinToString(", ")}",
+                        text = "البيئة: ${entry.env.entries.joinToString(", ") { "${it.key}=${it.value}" }}",
                         style = MaterialTheme.typography.bodySmall,
-                        color = CosmicColors.TextSecondary
+                        color = CosmicColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
+                } else {
+                    Spacer(modifier = Modifier.weight(1f))
                 }
-            }
-            IconButton(onClick = onDelete) {
-                Icon(Icons.Rounded.DeleteOutline, contentDescription = "حذف", tint = CosmicColors.Danger)
+
+                Row {
+                    IconButton(onClick = onEdit, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = "تعديل",
+                            tint = CosmicColors.TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "حذف",
+                            tint = CosmicColors.Danger,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
             }
         }
     }
@@ -374,19 +462,25 @@ private fun GithubMcpDialog(
 
 @Composable
 private fun CustomMcpDialog(
+    initialName: String? = null,
+    initialEntry: McpServerEntryDto? = null,
     onDismiss: () -> Unit,
     onConfirm: (name: String, command: String?, args: List<String>?, url: String?) -> Unit
 ) {
-    var isRemote by remember { mutableStateOf(false) }
-    var name by remember { mutableStateOf("") }
-    var command by remember { mutableStateOf("npx") }
-    var argsText by remember { mutableStateOf("") }
-    var url by remember { mutableStateOf("") }
+    val isEditMode = initialName != null && initialEntry != null
+    val initialRemote = initialEntry != null && initialEntry.command.isNullOrBlank() &&
+        (!initialEntry.serverUrl.isNullOrBlank() || !initialEntry.url.isNullOrBlank())
+
+    var isRemote by remember(initialName) { mutableStateOf(initialRemote) }
+    var name by remember(initialName) { mutableStateOf(initialName ?: "") }
+    var command by remember(initialName) { mutableStateOf(initialEntry?.command ?: "npx") }
+    var argsText by remember(initialName) { mutableStateOf(initialEntry?.args?.joinToString(" ").orEmpty()) }
+    var url by remember(initialName) { mutableStateOf(initialEntry?.serverUrl ?: initialEntry?.url ?: "") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = CosmicColors.Surface,
-        title = { Text("إضافة خادم MCP مخصص") },
+        title = { Text(if (isEditMode) "تعديل خادم MCP" else "إضافة خادم MCP مخصص") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -404,7 +498,8 @@ private fun CustomMcpDialog(
 
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { name = it },
+                    onValueChange = { if (!isEditMode) name = it },
+                    enabled = !isEditMode,
                     label = { Text("اسم الخادم (إنجليزي بدون مسافات)") },
                     placeholder = { Text("my_mcp") },
                     singleLine = true,

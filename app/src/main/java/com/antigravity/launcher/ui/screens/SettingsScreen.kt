@@ -22,24 +22,33 @@ import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.DataUsage
+import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,9 +57,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -60,15 +68,28 @@ import com.antigravity.launcher.BuildConfig
 import com.antigravity.launcher.data.ConnectionState
 import com.antigravity.launcher.data.DEFAULT_ANTIGRAVITY_URL
 import com.antigravity.launcher.ui.MainUiState
+import com.antigravity.launcher.ui.components.QuotaBucketRow
 import com.antigravity.launcher.ui.theme.CosmicColors
-import kotlin.math.roundToInt
+import kotlin.math.abs
 
 @Composable
 fun SettingsScreen(
     uiState: MainUiState,
     onSaveAndConnect: (host: String, port: String, token: String) -> Unit,
+    onScanQrPairing: () -> Unit,
+    onOpenQuickPairDialog: () -> Unit,
+    onRefreshHealth: () -> Unit,
+    onRefreshModels: () -> Unit,
+    onDisconnect: () -> Unit,
+    onClearServerConfig: () -> Unit,
     onRefreshUsage: () -> Unit,
     onToggleKeepScreenOn: (Boolean) -> Unit,
+    onToggleNotifications: (Boolean) -> Unit,
+    onChangeFontScale: (Float) -> Unit,
+    onToggleSlashBar: (Boolean) -> Unit,
+    onToggleLiveActivity: (Boolean) -> Unit,
+    onToggleEcoMode: (Boolean) -> Unit,
+    onChangeContextWarnTokens: (Int) -> Unit,
     onOpenWebFallback: (String) -> Unit,
     onExportBackup: () -> Unit,
     onOpenImportBackup: () -> Unit
@@ -77,30 +98,58 @@ fun SettingsScreen(
     var portInput by remember { mutableStateOf(uiState.settings.serverPort.toString()) }
     var tokenInput by remember { mutableStateOf(uiState.settings.authToken) }
     var showToken by remember { mutableStateOf(false) }
+    var showClearConfirm by remember { mutableStateOf(false) }
 
-    LaunchedEffect(uiState.settings.serverHost, uiState.settings.serverPort, uiState.settings.authToken) {
-        if (hostInput.isBlank() && uiState.settings.serverHost.isNotBlank()) {
+    val settingsSignature = "${uiState.isLoaded}|${uiState.settings.serverHost}|${uiState.settings.serverPort}|${uiState.settings.authToken}"
+    LaunchedEffect(settingsSignature) {
+        if (uiState.isLoaded) {
             hostInput = uiState.settings.serverHost
-        }
-        if (tokenInput.isBlank() && uiState.settings.authToken.isNotBlank()) {
+            portInput = uiState.settings.serverPort.toString()
             tokenInput = uiState.settings.authToken
         }
-        portInput = uiState.settings.serverPort.toString()
     }
+
+    val isConnecting = uiState.connectionState == ConnectionState.CONNECTING
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // 1. Tailscale Server Bridge Connection Settings
+        // 1. Tailscale Server Bridge Connection Settings + Quick QR Pairing
         item {
             SettingsSectionCard(title = "الاتصال بسيرفر اللينكس (Tailscale Bridge)") {
                 Text(
-                    text = "أدخل البيانات التي طبعها سكربت server/install.sh على سيرفرك اللينكس (يجب تشغيل Tailscale على جوالك).",
+                    text = "امسح رمز QR الذي يطبعه server/install.sh --show-qr أو أدخل البيانات يدوياً (مع تشغيل Tailscale على جوالك).",
                     style = MaterialTheme.typography.bodySmall,
                     color = CosmicColors.TextSecondary
                 )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onScanQrPairing,
+                        enabled = !isConnecting,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("مسح QR")
+                    }
+                    OutlinedButton(
+                        onClick = onOpenQuickPairDialog,
+                        enabled = !isConnecting,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("لصق رابط")
+                    }
+                }
 
                 OutlinedTextField(
                     value = hostInput,
@@ -144,27 +193,38 @@ fun SettingsScreen(
 
                 Button(
                     onClick = { onSaveAndConnect(hostInput, portInput, tokenInput) },
+                    enabled = !isConnecting,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Icon(Icons.Rounded.CloudDone, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("حفظ واختبار الاتصال")
+                    if (isConnecting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("جارٍ الاتصال والتحقق...")
+                    } else {
+                        Icon(Icons.Rounded.CloudDone, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("حفظ واختبار الاتصال")
+                    }
                 }
 
-                // Live Server Health Card
+                // Live Server Health & Diagnostics Card
                 uiState.health?.let { health ->
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = CosmicColors.Success.copy(alpha = 0.14f),
+                        color = CosmicColors.Success.copy(alpha = 0.12f),
                         border = BorderStroke(1.dp, CosmicColors.Success.copy(alpha = 0.45f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
                             modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -177,7 +237,7 @@ fun SettingsScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
-                                    text = "متصل بالخادم (${health.tailscaleHost}:${health.port})",
+                                    text = "متصل (${health.tailscaleHost}:${health.port}) • جسر v${health.version}",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = CosmicColors.Success
                                 )
@@ -193,10 +253,39 @@ fun SettingsScreen(
                                 color = CosmicColors.TextPrimary
                             )
                             Text(
-                                text = "مجلدات المشاريع المسموحة: ${uiState.workspaces.size} • المهام النشطة: ${health.activeTasks}",
+                                text = "وقت التشغيل: ${formatUptime(health.uptimeSeconds)} • الجلسات: ${health.totalSessions} • المهام النشطة: ${health.activeTasks}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = CosmicColors.TextSecondary
                             )
+                            Text(
+                                text = "المشاريع المسموحة: ${uiState.workspaces.size} • الموديلات: ${uiState.modelFamilies.size.takeIf { it > 0 } ?: uiState.models.size}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CosmicColors.TextSecondary
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onRefreshHealth,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Rounded.NetworkCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("فحص السيرفر", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = onRefreshModels,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("تحديث الموديلات", fontSize = 12.sp)
                         }
                     }
                 } ?: run {
@@ -215,17 +304,46 @@ fun SettingsScreen(
                         }
                     }
                 }
+
+                if (uiState.settings.isServerConfigured) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onDisconnect,
+                            enabled = uiState.connectionState == ConnectionState.CONNECTED,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Rounded.LinkOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("قطع الاتصال", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { showClearConfirm = true },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = CosmicColors.Danger),
+                            border = BorderStroke(1.dp, CosmicColors.Danger.copy(alpha = 0.5f)),
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Rounded.DeleteForever, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("مسح الربط", fontSize = 12.sp)
+                        }
+                    }
+                }
             }
         }
 
-        // 2. Account Quota & Local Usage (5-Hour + Weekly)
+        // 2. Account Quota & Detailed Token Tracking (Settings-only, clean & comprehensive)
         if (uiState.settings.isServerConfigured) {
             item {
-                SettingsSectionCard(title = "حصة الاستخدام (5 ساعات والأسبوعي)") {
+                SettingsSectionCard(title = "حصة الاستخدام (الليميت والتوكنز)") {
                     val usage = uiState.usage
                     if (usage == null) {
                         Text(
-                            text = "اضغط تحديث لجلب بيانات استهلاك الحصة من السيرفر.",
+                            text = "اضغط تحديث لجلب بيانات استهلاك الحصة (5 ساعات والأسبوعي) من السيرفر.",
                             style = MaterialTheme.typography.bodySmall,
                             color = CosmicColors.TextSecondary
                         )
@@ -259,74 +377,53 @@ fun SettingsScreen(
                                             )
                                         }
                                         group.fiveHour?.let { b ->
-                                            val c = when {
-                                                b.remainingPercent >= 50.0 -> CosmicColors.Success
-                                                b.remainingPercent >= 20.0 -> CosmicColors.Warning
-                                                else -> CosmicColors.Danger
-                                            }
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween
-                                            ) {
-                                                Text("حد الـ 5 ساعات (المتبقي)", style = MaterialTheme.typography.bodySmall)
-                                                Text(
-                                                    text = "${b.remainingPercent.roundToInt()}%",
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 12.sp,
-                                                    color = c
-                                                )
-                                            }
-                                            LinearProgressIndicator(
-                                                progress = { b.remainingFraction.toFloat().coerceIn(0f, 1f) },
-                                                color = c,
-                                                trackColor = CosmicColors.Background,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(6.dp)
-                                                    .clip(RoundedCornerShape(3.dp))
-                                            )
+                                            QuotaBucketRow(title = "حد الـ 5 ساعات (المتبقي)", bucket = b)
                                         }
                                         group.weekly?.let { b ->
-                                            val c = when {
-                                                b.remainingPercent >= 50.0 -> CosmicColors.Success
-                                                b.remainingPercent >= 20.0 -> CosmicColors.Warning
-                                                else -> CosmicColors.Danger
-                                            }
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween
-                                            ) {
-                                                Text("الحد الأسبوعي (المتبقي)", style = MaterialTheme.typography.bodySmall)
-                                                Text(
-                                                    text = "${b.remainingPercent.roundToInt()}%",
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 12.sp,
-                                                    color = c
-                                                )
-                                            }
-                                            LinearProgressIndicator(
-                                                progress = { b.remainingFraction.toFloat().coerceIn(0f, 1f) },
-                                                color = c,
-                                                trackColor = CosmicColors.Background,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(6.dp)
-                                                    .clip(RoundedCornerShape(3.dp))
-                                            )
+                                            QuotaBucketRow(title = "الحد الأسبوعي (المتبقي)", bucket = b)
                                         }
                                     }
                                 }
                             }
                         }
+
+                        // Detailed Local Tracking Breakdown
                         val w5 = usage.localTracking.fiveHourWindow
                         val ww = usage.localTracking.weeklyWindow
-                        Text(
-                            text = "تتبع الجسر المحلي — 5 ساعات: ${w5.requests} طلب (${w5.totalTokens} توكن) • أسبوعي: ${ww.requests} طلب (${ww.totalTokens} توكن)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = CosmicColors.TextSecondary
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = CosmicColors.Background,
+                            border = BorderStroke(1.dp, CosmicColors.Border.copy(alpha = 0.7f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "إحصائيات الجسر المحلية",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = CosmicColors.Secondary
+                                )
+                                Text(
+                                    text = "آخر 5 ساعات: ${w5.requests} طلب • ${formatTokens(w5.totalTokens)} توكن (إدخال ${formatTokens(w5.inputTokens)} / إخراج ${formatTokens(w5.outputTokens)} / تفكير ${formatTokens(w5.thinkingTokens)})",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = CosmicColors.TextSecondary
+                                )
+                                Text(
+                                    text = "آخر 7 أيام: ${ww.requests} طلب • ${formatTokens(ww.totalTokens)} توكن (كاش ${formatTokens(ww.cacheReadTokens)})",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = CosmicColors.TextSecondary
+                                )
+                                if (usage.note.isNotBlank()) {
+                                    Text(
+                                        text = usage.note,
+                                        fontSize = 11.sp,
+                                        color = CosmicColors.TextSecondary.copy(alpha = 0.8f)
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     OutlinedButton(
@@ -341,36 +438,105 @@ fun SettingsScreen(
                             Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                         }
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("تحديث بيانات الحصة")
+                        Text("تحديث بيانات الحصة الآن")
                     }
                 }
             }
         }
 
-        // 3. Display & Utility Options
+        // 3. Token Saver (Eco Mode & Context Alert Threshold)
         item {
-            SettingsSectionCard(title = "خيارات التطبيق") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onToggleKeepScreenOn(!uiState.settings.keepScreenOn) }
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("إبقاء الشاشة مضاءة", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            text = "يمنع إطفاء الشاشة أثناء متابعة بث المهام المباشر",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = CosmicColors.TextSecondary
-                        )
-                    }
-                    Switch(
-                        checked = uiState.settings.keepScreenOn,
-                        onCheckedChange = onToggleKeepScreenOn
+            SettingsSectionCard(title = "توفير التوكنز (Token Saver)") {
+                SettingsToggleRow(
+                    title = "الوضع الاقتصادي (Eco / Concise Mode)",
+                    subtitle = "يطلب إجابات مركزة ومختصرة لتقليل استهلاك توكنز الإخراج تلقائياً",
+                    checked = uiState.settings.ecoMode,
+                    onCheckedChange = onToggleEcoMode
+                )
+
+                HorizontalDivider(color = CosmicColors.Border.copy(alpha = 0.6f))
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("حد التنبيه عند تضخم سياق المحادثة", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        text = "يظهر شريط اقتراح الضغط (/compact) أو التلخيص عند تجاوز سياق المحادثة هذا الحد:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CosmicColors.TextSecondary
                     )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            40_000 to "40K",
+                            60_000 to "60K",
+                            100_000 to "100K",
+                            150_000 to "150K"
+                        ).forEach { (limit, label) ->
+                            FilterChip(
+                                selected = uiState.settings.contextWarnTokens == limit,
+                                onClick = { onChangeContextWarnTokens(limit) },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
                 }
+            }
+        }
+
+        // 4. Chat & Display Preferences
+        item {
+            SettingsSectionCard(title = "تخصيص المحادثة والعرض") {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("حجم خط المحادثة والأكواد", style = MaterialTheme.typography.bodyLarge)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            0.9f to "صغير",
+                            1.0f to "متوسط",
+                            1.15f to "كبير",
+                            1.25f to "كبير جداً"
+                        ).forEach { (scale, label) ->
+                            FilterChip(
+                                selected = abs(uiState.settings.chatFontScale - scale) < 0.04f,
+                                onClick = { onChangeFontScale(scale) },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = CosmicColors.Border.copy(alpha = 0.6f))
+
+                SettingsToggleRow(
+                    title = "إظهار شريط أوامر السلاش السريعة",
+                    subtitle = "يعرض أزرار /plan و /goal أعلى مربع الكتابة في المحادثة",
+                    checked = uiState.settings.showSlashBar,
+                    onCheckedChange = onToggleSlashBar
+                )
+
+                HorizontalDivider(color = CosmicColors.Border.copy(alpha = 0.6f))
+
+                SettingsToggleRow(
+                    title = "إظهار بطاقة نشاط الأدوات الحية",
+                    subtitle = "يعرض خطوات التفكير وقراءة/تعديل الملفات أثناء عمل الوكيل",
+                    checked = uiState.settings.showLiveActivity,
+                    onCheckedChange = onToggleLiveActivity
+                )
+
+                HorizontalDivider(color = CosmicColors.Border.copy(alpha = 0.6f))
+
+                SettingsToggleRow(
+                    title = "إبقاء الشاشة مضاءة",
+                    subtitle = "يمنع إطفاء الشاشة أثناء متابعة بث المهام المباشر",
+                    checked = uiState.settings.keepScreenOn,
+                    onCheckedChange = onToggleKeepScreenOn
+                )
+
+                HorizontalDivider(color = CosmicColors.Border.copy(alpha = 0.6f))
+
+                SettingsToggleRow(
+                    title = "إشعارات اكتمال المهام",
+                    subtitle = "تنبيهك فور انتهاء أو تعثّر مهمة طويلة أثناء وجود التطبيق في الخلفية",
+                    checked = uiState.settings.notificationsEnabled,
+                    onCheckedChange = onToggleNotifications
+                )
 
                 OutlinedButton(
                     onClick = { onOpenWebFallback(DEFAULT_ANTIGRAVITY_URL) },
@@ -384,7 +550,7 @@ fun SettingsScreen(
             }
         }
 
-        // 3. Backup & Restore
+        // 4. Backup & Restore
         item {
             SettingsSectionCard(title = "النسخ الاحتياطي للقوالب والإعدادات") {
                 Text(
@@ -418,7 +584,7 @@ fun SettingsScreen(
             }
         }
 
-        // 4. About Card
+        // 5. About Card
         item {
             Card(
                 shape = RoundedCornerShape(18.dp),
@@ -443,7 +609,7 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = "واجهة أندرويد أصلية (Native) تتصل مباشرة بخادم الجسر (Server Bridge) على سيرفرك اللينكس عبر Tailscale بدون فتح أي متصفح.",
+                            text = "واجهة أندرويد أصلية مع Markdown وكتل الكود، إدارة السكيلات الرسمية (SKILL.md)، قوالب ذكية بالمتغيرات، ربط QR، وإعادة اتصال تلقائي عبر Tailscale.",
                             style = MaterialTheme.typography.bodySmall,
                             color = CosmicColors.TextSecondary
                         )
@@ -454,6 +620,71 @@ fun SettingsScreen(
 
         item { Spacer(modifier = Modifier.height(12.dp)) }
     }
+
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            containerColor = CosmicColors.Surface,
+            title = { Text("مسح بيانات اتصال السيرفر") },
+            text = { Text("سيتم حذف عنوان السيرفر ورمز AUTH_TOKEN من التطبيق وقطع الاتصال (لن يتم حذف قوالبك).") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearConfirm = false
+                        onClearServerConfig()
+                    }
+                ) { Text("مسح") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) { Text("إلغاء") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = CosmicColors.TextSecondary
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+private fun formatUptime(seconds: Double): String {
+    val totalSec = seconds.toLong().coerceAtLeast(0L)
+    val days = totalSec / 86400
+    val hours = (totalSec % 86400) / 3600
+    val mins = (totalSec % 3600) / 60
+    return when {
+        days > 0 -> "${days}ي ${hours}س"
+        hours > 0 -> "${hours}س ${mins}د"
+        else -> "${mins}د"
+    }
+}
+
+private fun formatTokens(count: Long): String = when {
+    count >= 1_000_000 -> String.format("%.1fM", count / 1_000_000.0)
+    count >= 1_000 -> String.format("%.1fK", count / 1_000.0)
+    else -> count.toString()
 }
 
 @Composable

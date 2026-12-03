@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -32,11 +33,14 @@ class AppRepository(private val context: Context) {
         val SELECTED_MODEL = stringPreferencesKey("selected_model")
         val SELECTED_THINKING_LEVEL = stringPreferencesKey("selected_thinking_level")
         val DEFAULT_URL = stringPreferencesKey("default_url")
-        val AUTO_LAUNCH = booleanPreferencesKey("auto_launch_on_start")
-        val SLASH_COPY_AND_OPEN = booleanPreferencesKey("slash_copy_and_open")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
+        val NOTIFICATIONS_ENABLED = booleanPreferencesKey("notifications_enabled")
+        val CHAT_FONT_SCALE = floatPreferencesKey("chat_font_scale")
+        val SHOW_SLASH_BAR = booleanPreferencesKey("show_slash_bar")
+        val SHOW_LIVE_ACTIVITY = booleanPreferencesKey("show_live_activity")
+        val ECO_MODE = booleanPreferencesKey("eco_mode")
+        val CONTEXT_WARN_TOKENS = intPreferencesKey("context_warn_tokens")
         val PREFERRED_BROWSER = stringPreferencesKey("preferred_browser_pkg")
-        val SHORTCUTS_JSON = stringPreferencesKey("shortcuts_json")
         val PROMPTS_JSON = stringPreferencesKey("prompts_json")
     }
 
@@ -49,21 +53,15 @@ class AppRepository(private val context: Context) {
             selectedModel = prefs[Keys.SELECTED_MODEL] ?: "",
             selectedThinkingLevel = prefs[Keys.SELECTED_THINKING_LEVEL] ?: "high",
             defaultUrl = prefs[Keys.DEFAULT_URL] ?: DEFAULT_ANTIGRAVITY_URL,
-            autoLaunchOnStart = prefs[Keys.AUTO_LAUNCH] ?: false,
-            slashCopyAndOpen = prefs[Keys.SLASH_COPY_AND_OPEN] ?: true,
             keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
+            notificationsEnabled = prefs[Keys.NOTIFICATIONS_ENABLED] ?: true,
+            chatFontScale = prefs[Keys.CHAT_FONT_SCALE] ?: 1.0f,
+            showSlashBar = prefs[Keys.SHOW_SLASH_BAR] ?: true,
+            showLiveActivity = prefs[Keys.SHOW_LIVE_ACTIVITY] ?: true,
+            ecoMode = prefs[Keys.ECO_MODE] ?: false,
+            contextWarnTokens = prefs[Keys.CONTEXT_WARN_TOKENS] ?: 60_000,
             preferredBrowserPackage = prefs[Keys.PREFERRED_BROWSER] ?: ""
         )
-    }
-
-    val shortcutsFlow: Flow<List<ProjectShortcut>> = context.dataStore.data.map { prefs ->
-        val raw = prefs[Keys.SHORTCUTS_JSON]
-        if (raw == null) {
-            DefaultData.defaultShortcuts
-        } else {
-            runCatching { json.decodeFromString<List<ProjectShortcut>>(raw) }
-                .getOrElse { DefaultData.defaultShortcuts }
-        }
     }
 
     val promptsFlow: Flow<List<PromptTemplate>> = context.dataStore.data.map { prefs ->
@@ -87,16 +85,14 @@ class AppRepository(private val context: Context) {
             prefs[Keys.SELECTED_MODEL] = updated.selectedModel
             prefs[Keys.SELECTED_THINKING_LEVEL] = updated.selectedThinkingLevel
             prefs[Keys.DEFAULT_URL] = updated.defaultUrl
-            prefs[Keys.AUTO_LAUNCH] = updated.autoLaunchOnStart
-            prefs[Keys.SLASH_COPY_AND_OPEN] = updated.slashCopyAndOpen
             prefs[Keys.KEEP_SCREEN_ON] = updated.keepScreenOn
+            prefs[Keys.NOTIFICATIONS_ENABLED] = updated.notificationsEnabled
+            prefs[Keys.CHAT_FONT_SCALE] = updated.chatFontScale
+            prefs[Keys.SHOW_SLASH_BAR] = updated.showSlashBar
+            prefs[Keys.SHOW_LIVE_ACTIVITY] = updated.showLiveActivity
+            prefs[Keys.ECO_MODE] = updated.ecoMode
+            prefs[Keys.CONTEXT_WARN_TOKENS] = updated.contextWarnTokens
             prefs[Keys.PREFERRED_BROWSER] = updated.preferredBrowserPackage
-        }
-    }
-
-    suspend fun saveShortcuts(shortcuts: List<ProjectShortcut>) {
-        context.dataStore.edit { prefs ->
-            prefs[Keys.SHORTCUTS_JSON] = json.encodeToString(shortcuts)
         }
     }
 
@@ -109,9 +105,8 @@ class AppRepository(private val context: Context) {
     suspend fun exportBackupJson(): String {
         val currentSettings = settingsFlow.first().copy(authToken = "") // Never export secret token in plaintext backup
         val backup = AppBackupData(
-            version = 2,
+            version = 3,
             settings = currentSettings,
-            shortcuts = shortcutsFlow.first(),
             prompts = promptsFlow.first()
         )
         return json.encodeToString(backup)

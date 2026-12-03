@@ -1,10 +1,18 @@
 package com.antigravity.launcher.network
 
+import com.antigravity.launcher.data.CompactSessionResponse
 import com.antigravity.launcher.data.HealthResponse
 import com.antigravity.launcher.data.McpListResponse
+import com.antigravity.launcher.data.McpPatchRequest
 import com.antigravity.launcher.data.McpUpsertRequest
 import com.antigravity.launcher.data.ModelsResponse
+import com.antigravity.launcher.data.SessionRenameRequest
 import com.antigravity.launcher.data.SessionsResponse
+import com.antigravity.launcher.data.SkillPatchRequest
+import com.antigravity.launcher.data.SkillUpsertRequest
+import com.antigravity.launcher.data.SkillsListResponse
+import com.antigravity.launcher.data.UploadFileRequest
+import com.antigravity.launcher.data.UploadFileResponse
 import com.antigravity.launcher.data.UsageResponse
 import com.antigravity.launcher.data.WorkspacesResponse
 import kotlinx.coroutines.Dispatchers
@@ -14,6 +22,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -47,6 +56,17 @@ object BridgeFormatting {
 
     fun httpBaseUrl(host: String, port: Int): String = "http://${normalizeHost(host)}:$port"
 
+    fun buildEndpointUrl(host: String, port: Int, vararg pathSegments: String): HttpUrl {
+        val builder = HttpUrl.Builder()
+            .scheme("http")
+            .host(normalizeHost(host))
+            .port(port)
+        for (segment in pathSegments) {
+            builder.addPathSegment(segment)
+        }
+        return builder.build()
+    }
+
     fun wsChatUrl(
         host: String,
         port: Int,
@@ -69,7 +89,7 @@ sealed interface BridgeWsEvent {
     data object Opened : BridgeWsEvent
     data class Message(val payload: JsonObject) : BridgeWsEvent
     data class Closed(val code: Int, val reason: String) : BridgeWsEvent
-    data class Failure(val message: String) : BridgeWsEvent
+    data class Failure(val message: String, val isAuthError: Boolean = false) : BridgeWsEvent
 }
 
 class BridgeClient {
@@ -88,10 +108,13 @@ class BridgeClient {
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
+    @Volatile
     private var activeSocket: WebSocket? = null
 
-    suspend fun getHealth(host: String, port: Int, token: String): Result<HealthResponse> =
-        getJson("${BridgeFormatting.httpBaseUrl(host, port)}/api/health", token)
+    suspend fun getHealth(host: String, port: Int, token: String, refresh: Boolean = false): Result<HealthResponse> {
+        val base = "${BridgeFormatting.httpBaseUrl(host, port)}/api/health"
+        return getJson(if (refresh) "$base?refresh=true" else base, token)
+    }
 
     suspend fun getWorkspaces(host: String, port: Int, token: String): Result<WorkspacesResponse> =
         getJson("${BridgeFormatting.httpBaseUrl(host, port)}/api/workspaces", token)
@@ -109,6 +132,102 @@ class BridgeClient {
             base
         }
         return getJson(url, token)
+    }
+
+    suspend fun renameSession(
+        host: String,
+        port: Int,
+        token: String,
+        sessionId: String,
+        title: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(SessionRenameRequest(title = title)).toRequestBody(jsonMediaType)
+            val request = Request.Builder()
+                .url(BridgeFormatting.buildEndpointUrl(host, port, "api", "sessions", sessionId))
+                .header("Authorization", "Bearer $token")
+                .patch(payload)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorDetail(text, response.code))
+                }
+                text
+            }
+        }
+    }
+
+    suspend fun deleteSession(
+        host: String,
+        port: Int,
+        token: String,
+        sessionId: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val request = Request.Builder()
+                .url(BridgeFormatting.buildEndpointUrl(host, port, "api", "sessions", sessionId))
+                .header("Authorization", "Bearer $token")
+                .delete()
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorDetail(text, response.code))
+                }
+                text
+            }
+        }
+    }
+
+    suspend fun compactSession(
+        host: String,
+        port: Int,
+        token: String,
+        sessionId: String
+    ): Result<CompactSessionResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val emptyBody = "{}".toRequestBody(jsonMediaType)
+            val request = Request.Builder()
+                .url(BridgeFormatting.buildEndpointUrl(host, port, "api", "sessions", sessionId, "compact"))
+                .header("Authorization", "Bearer $token")
+                .post(emptyBody)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorDetail(text, response.code))
+                }
+                json.decodeFromString<CompactSessionResponse>(text)
+            }
+        }
+    }
+
+    suspend fun uploadAttachment(
+        host: String,
+        port: Int,
+        token: String,
+        body: UploadFileRequest
+    ): Result<UploadFileResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(body).toRequestBody(jsonMediaType)
+            val request = Request.Builder()
+                .url(BridgeFormatting.buildEndpointUrl(host, port, "api", "uploads"))
+                .header("Authorization", "Bearer $token")
+                .post(payload)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorDetail(text, response.code))
+                }
+                json.decodeFromString<UploadFileResponse>(text)
+            }
+        }
     }
 
     suspend fun getModels(
@@ -149,9 +268,34 @@ class BridgeClient {
         runCatching {
             val payload = json.encodeToString(body).toRequestBody(jsonMediaType)
             val request = Request.Builder()
-                .url("${BridgeFormatting.httpBaseUrl(host, port)}/api/mcp")
+                .url(BridgeFormatting.buildEndpointUrl(host, port, "api", "mcp"))
                 .header("Authorization", "Bearer $token")
                 .post(payload)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorDetail(text, response.code))
+                }
+                text
+            }
+        }
+    }
+
+    suspend fun patchMcpServer(
+        host: String,
+        port: Int,
+        token: String,
+        name: String,
+        body: McpPatchRequest
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(body).toRequestBody(jsonMediaType)
+            val request = Request.Builder()
+                .url(BridgeFormatting.buildEndpointUrl(host, port, "api", "mcp", name))
+                .header("Authorization", "Bearer $token")
+                .patch(payload)
                 .build()
 
             httpClient.newCall(request).execute().use { response ->
@@ -172,7 +316,102 @@ class BridgeClient {
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val request = Request.Builder()
-                .url("${BridgeFormatting.httpBaseUrl(host, port)}/api/mcp/$name")
+                .url(BridgeFormatting.buildEndpointUrl(host, port, "api", "mcp", name))
+                .header("Authorization", "Bearer $token")
+                .delete()
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorDetail(text, response.code))
+                }
+                text
+            }
+        }
+    }
+
+    suspend fun getSkills(
+        host: String,
+        port: Int,
+        token: String,
+        workspace: String? = null
+    ): Result<SkillsListResponse> {
+        val base = "${BridgeFormatting.httpBaseUrl(host, port)}/api/skills"
+        val url = if (!workspace.isNullOrBlank()) {
+            "$base?workspace=${BridgeFormatting.encodeQueryParam(workspace)}"
+        } else {
+            base
+        }
+        return getJson(url, token)
+    }
+
+    suspend fun upsertSkill(
+        host: String,
+        port: Int,
+        token: String,
+        body: SkillUpsertRequest
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(body).toRequestBody(jsonMediaType)
+            val request = Request.Builder()
+                .url(BridgeFormatting.buildEndpointUrl(host, port, "api", "skills"))
+                .header("Authorization", "Bearer $token")
+                .post(payload)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorDetail(text, response.code))
+                }
+                text
+            }
+        }
+    }
+
+    suspend fun patchSkill(
+        host: String,
+        port: Int,
+        token: String,
+        scope: String,
+        name: String,
+        body: SkillPatchRequest
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(body).toRequestBody(jsonMediaType)
+            val request = Request.Builder()
+                .url(BridgeFormatting.buildEndpointUrl(host, port, "api", "skills", scope, name))
+                .header("Authorization", "Bearer $token")
+                .patch(payload)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorDetail(text, response.code))
+                }
+                text
+            }
+        }
+    }
+
+    suspend fun deleteSkill(
+        host: String,
+        port: Int,
+        token: String,
+        scope: String,
+        name: String,
+        workspace: String? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val urlBuilder = BridgeFormatting.buildEndpointUrl(host, port, "api", "skills", scope, name)
+                .newBuilder()
+            if (!workspace.isNullOrBlank()) {
+                urlBuilder.addQueryParameter("workspace", workspace)
+            }
+            val request = Request.Builder()
+                .url(urlBuilder.build())
                 .header("Authorization", "Bearer $token")
                 .delete()
                 .build()
@@ -220,14 +459,16 @@ class BridgeClient {
             .header("Authorization", "Bearer $token")
             .build()
 
-        activeSocket = httpClient.newWebSocket(
+        val socket = httpClient.newWebSocket(
             request,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (webSocket !== activeSocket) return
                     onEvent(BridgeWsEvent.Opened)
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (webSocket !== activeSocket) return
                     val obj = runCatching { json.decodeFromString<JsonObject>(text) }.getOrNull()
                     if (obj != null) {
                         onEvent(BridgeWsEvent.Message(obj))
@@ -239,18 +480,24 @@ class BridgeClient {
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (webSocket !== activeSocket) return
+                    activeSocket = null
                     onEvent(BridgeWsEvent.Closed(code, reason))
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (webSocket !== activeSocket) return
+                    activeSocket = null
+                    val isAuth = response?.code == 401 || response?.code == 403
                     val detail = when (response?.code) {
                         401, 403 -> "فشلت المصادقة — تأكد من صحة Auth Token"
                         else -> t.localizedMessage ?: "تعذّر الاتصال بخادم الجسر"
                     }
-                    onEvent(BridgeWsEvent.Failure(detail))
+                    onEvent(BridgeWsEvent.Failure(detail, isAuthError = isAuth))
                 }
             }
         )
+        activeSocket = socket
     }
 
     fun sendPrompt(
@@ -279,6 +526,13 @@ class BridgeClient {
         return activeSocket?.send(payload.toString()) == true
     }
 
+    fun sendDetach(): Boolean {
+        val payload = buildJsonObject {
+            put("type", "detach")
+        }
+        return activeSocket?.send(payload.toString()) == true
+    }
+
     fun sendCancel(sessionId: String?): Boolean {
         val payload = buildJsonObject {
             put("type", "cancel")
@@ -296,8 +550,9 @@ class BridgeClient {
     }
 
     fun disconnectWebSocket() {
-        activeSocket?.close(1000, "Client closing")
+        val current = activeSocket
         activeSocket = null
+        current?.close(1000, "Client closing")
     }
 
     private fun extractErrorDetail(body: String, statusCode: Int): String {
