@@ -324,12 +324,13 @@ private fun formatInlineMarkdown(line: String, fontScale: Float = 1.0f): Annotat
                             background = CosmicColors.Background
                         )
                     ) {
-                        append(" ${token.substring(1, token.length - 1)} ")
+                        append("\u200E${token.substring(1, token.length - 1)}\u200E")
                     }
                 }
                 token.startsWith("**") && token.endsWith("**") && token.length >= 4 -> {
+                    val inner = token.substring(2, token.length - 2)
                     withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = Color.White)) {
-                        append(token.substring(2, token.length - 2))
+                        append(inner.replace("`", ""))
                     }
                 }
                 token.startsWith("*") && token.endsWith("*") && token.length >= 2 -> {

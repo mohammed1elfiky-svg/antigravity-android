@@ -148,24 +148,26 @@ fun AntigravityApp(
         containerColor = CosmicColors.Background,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
-            CenterAlignedTopAppBar(
-                title = {
-                    Text(
-                        text = when (currentTab) {
-                            AppTab.CHAT -> "Antigravity"
-                            AppTab.PROMPTS -> "قوالب الأوامر"
-                            AppTab.SKILLS -> "سكيلات Antigravity"
-                            AppTab.MCP -> "خوادم MCP"
-                            AppTab.SETTINGS -> "الإعدادات والربط"
-                        },
-                        style = MaterialTheme.typography.titleLarge
+            if (currentTab != AppTab.CHAT) {
+                CenterAlignedTopAppBar(
+                    title = {
+                        Text(
+                            text = when (currentTab) {
+                                AppTab.CHAT -> "Antigravity"
+                                AppTab.PROMPTS -> "قوالب الأوامر"
+                                AppTab.SKILLS -> "سكيلات Antigravity"
+                                AppTab.MCP -> "خوادم MCP"
+                                AppTab.SETTINGS -> "الإعدادات والربط"
+                            },
+                            style = MaterialTheme.typography.titleLarge
+                        )
+                    },
+                    colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
+                        containerColor = CosmicColors.Background,
+                        titleContentColor = CosmicColors.TextPrimary
                     )
-                },
-                colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                    containerColor = CosmicColors.Background,
-                    titleContentColor = CosmicColors.TextPrimary
                 )
-            )
+            }
         },
         floatingActionButton = {
             if (currentTab == AppTab.PROMPTS) {
