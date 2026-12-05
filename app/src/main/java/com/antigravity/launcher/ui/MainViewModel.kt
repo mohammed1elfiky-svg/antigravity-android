@@ -806,6 +806,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun createWorkspace(name: String, initGit: Boolean, onResult: (Boolean, String) -> Unit) {
+        val settings = _uiState.value.settings
+        val trimmed = name.trim()
+        if (!settings.isServerConfigured) {
+            onResult(false, "اضبط اتصال السيرفر أولاً")
+            return
+        }
+        if (trimmed.isBlank()) {
+            onResult(false, "أدخل اسم المشروع")
+            return
+        }
+        viewModelScope.launch {
+            val res = bridgeClient.createWorkspace(
+                host = settings.serverHost,
+                port = settings.serverPort,
+                token = settings.authToken,
+                name = trimmed,
+                initGit = initGit
+            )
+            res.fold(
+                onSuccess = { created ->
+                    _uiState.update { state ->
+                        state.copy(
+                            workspaces = created.workspaces.ifEmpty { state.workspaces + created.workspace },
+                            settings = state.settings.copy(selectedWorkspace = created.workspace.path)
+                        )
+                    }
+                    repository.updateSettings { it.copy(selectedWorkspace = created.workspace.path) }
+                    startNewSession()
+                    refreshSkills()
+                    onResult(true, "تم إنشاء المشروع '${created.workspace.name}' وفتحه بنجاح")
+                },
+                onFailure = { err ->
+                    onResult(false, err.localizedMessage ?: "فشل إنشاء المشروع")
+                }
+            )
+        }
+    }
+
     private suspend fun loadWorkspaceSessionsAndAutoAttach(workspacePath: String) {
         val settings = _uiState.value.settings
         if (!settings.isServerConfigured) {

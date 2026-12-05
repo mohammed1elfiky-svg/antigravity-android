@@ -264,6 +264,9 @@ fun AntigravityApp(
                             viewModel.selectWorkspace(it)
                             showMessage("تم تبديل المشروع وتحميل آخر محادثاته")
                         },
+                        onCreateWorkspace = { name, initGit ->
+                            viewModel.createWorkspace(name, initGit) { _, msg -> showMessage(msg) }
+                        },
                         onSelectModel = { viewModel.selectModel(it) },
                         onSelectThinkingLevel = { viewModel.selectThinkingLevel(it) },
                         onNewSession = {

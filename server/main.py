@@ -25,9 +25,9 @@ from config import Settings, resolve_available_port, validate_tailscale_host
 from mcp_manager import McpConfigError, McpManager
 from session_manager import ChatSession, SessionManager
 from skills_manager import SkillConfigError, SkillsManager
-from workspaces import list_allowed_workspaces_async, validate_workspace_path
+from workspaces import create_new_workspace, list_allowed_workspaces_async, validate_workspace_path
 
-SERVER_VERSION = "1.4.0"
+SERVER_VERSION = "1.5.0"
 AGY_PROBE_CACHE_TTL_SECONDS = 60.0
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
 SAFE_UPLOAD_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
@@ -63,6 +63,11 @@ class UploadFileRequest(BaseModel):
     mime_type: str | None = Field(default=None, description="Optional MIME type")
     content_base64: str = Field(..., min_length=1, description="Base64-encoded file bytes")
     workspace: str | None = Field(default=None, description="Target workspace directory")
+
+
+class CreateWorkspaceRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=64, description="New project folder name")
+    init_git: bool = Field(default=True, description="Initialize a git repository inside the new folder")
 
 
 class SkillUpsertRequest(BaseModel):
@@ -206,6 +211,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         items = await list_allowed_workspaces_async(app.state.settings.allowed_workspaces)
         return {
             "count": len(items),
+            "workspaces": [asdict(item) for item in items],
+        }
+
+    @app.post("/api/workspaces", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_bearer_auth)])
+    async def create_workspace_http(body: CreateWorkspaceRequest) -> dict[str, Any]:
+        env_file = Path(__file__).resolve().parent / ".env"
+        try:
+            created = await create_new_workspace(
+                name=body.name,
+                allowed=app.state.settings.allowed_workspaces,
+                init_git=body.init_git,
+                env_file=env_file if env_file.is_file() else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        items = await list_allowed_workspaces_async(app.state.settings.allowed_workspaces)
+        return {
+            "workspace": asdict(created),
             "workspaces": [asdict(item) for item in items],
         }
 

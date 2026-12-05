@@ -29,6 +29,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowDropDown
@@ -47,6 +48,7 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Summarize
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -67,7 +69,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -115,6 +119,7 @@ fun ChatScreen(
     onSend: () -> Unit,
     onCancelTask: () -> Unit,
     onSelectWorkspace: (String) -> Unit,
+    onCreateWorkspace: (name: String, initGit: Boolean) -> Unit,
     onSelectModel: (String) -> Unit,
     onSelectThinkingLevel: (String) -> Unit,
     onNewSession: () -> Unit,
@@ -128,6 +133,7 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var showControlsSheet by remember { mutableStateOf(false) }
+    var showCreateWorkspaceDialog by remember { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
     var showSlashMenu by remember { mutableStateOf(false) }
     var showSessionsDialog by remember { mutableStateOf(false) }
@@ -744,9 +750,26 @@ fun ChatScreen(
 
                 HorizontalDivider(color = CosmicColors.Border)
 
-                // Workspaces Section
-                if (uiState.workspaces.isNotEmpty()) {
+                // Workspaces Section + Create New Project button
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
                     Text("المشروع (Workspace)", style = MaterialTheme.typography.titleSmall, color = CosmicColors.Secondary)
+                    TextButton(
+                        onClick = {
+                            showControlsSheet = false
+                            showCreateWorkspaceDialog = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("مشروع جديد", fontSize = 12.sp)
+                    }
+                }
+                if (uiState.workspaces.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         uiState.workspaces.forEach { ws: WorkspaceDto ->
                             val selected = ws.path == activeWorkspace?.path
@@ -863,6 +886,50 @@ fun ChatScreen(
             onCompactSession = { sid -> onCompactSession(sid) },
             onRenameSession = onRenameSession,
             onDeleteSession = onDeleteSession
+        )
+    }
+
+    if (showCreateWorkspaceDialog) {
+        var projectName by remember { mutableStateOf("") }
+        var initGit by remember { mutableStateOf(true) }
+        AlertDialog(
+            onDismissRequest = { showCreateWorkspaceDialog = false },
+            containerColor = CosmicColors.Surface,
+            title = { Text("إنشاء مشروع جديد") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = projectName,
+                        onValueChange = { projectName = it.replace(" ", "-") },
+                        label = { Text("اسم المشروع (إنجليزي بدون مسافات)") },
+                        placeholder = { Text("my-new-project") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("تهيئة مستودع Git تلقائياً (git init)", style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = initGit, onCheckedChange = { initGit = it })
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = projectName.isNotBlank(),
+                    onClick = {
+                        val cleaned = projectName.trim()
+                        showCreateWorkspaceDialog = false
+                        onCreateWorkspace(cleaned, initGit)
+                    }
+                ) { Text("إنشاء وفتح") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCreateWorkspaceDialog = false }) { Text("إلغاء") }
+            }
         )
     }
 }

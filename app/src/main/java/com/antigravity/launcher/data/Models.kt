@@ -118,6 +118,18 @@ data class WorkspacesResponse(
 )
 
 @Serializable
+data class CreateWorkspaceRequest(
+    val name: String,
+    @SerialName("init_git") val initGit: Boolean = true
+)
+
+@Serializable
+data class CreateWorkspaceResponse(
+    val workspace: WorkspaceDto,
+    val workspaces: List<WorkspaceDto> = emptyList()
+)
+
+@Serializable
 data class SessionSummaryDto(
     @SerialName("session_id") val sessionId: String,
     val workspace: String,

@@ -895,3 +895,22 @@ def test_uploads_and_session_compaction_and_context_tracking(test_env):
     assert compact_resp.status_code == 200
     assert compact_resp.json()["compacted"] is True
     assert compact_resp.json()["last_input_tokens"] <= 125
+
+
+def test_create_new_workspace_endpoint(test_env):
+    client: TestClient = test_env["client"]
+    resp = client.post(
+        "/api/workspaces",
+        headers=AUTH_HEADERS,
+        json={"name": "my-new-app", "init_git": True},
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["workspace"]["name"] == "my-new-app"
+    assert body["workspace"]["exists"] is True
+    assert body["workspace"]["is_git_repo"] is True
+    assert any(w["name"] == "my-new-app" for w in body["workspaces"])
+
+    # Invalid name rejected
+    bad = client.post("/api/workspaces", headers=AUTH_HEADERS, json={"name": "../hack"})
+    assert bad.status_code == 400

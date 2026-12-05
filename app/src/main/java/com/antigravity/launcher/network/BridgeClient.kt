@@ -1,6 +1,8 @@
 package com.antigravity.launcher.network
 
 import com.antigravity.launcher.data.CompactSessionResponse
+import com.antigravity.launcher.data.CreateWorkspaceRequest
+import com.antigravity.launcher.data.CreateWorkspaceResponse
 import com.antigravity.launcher.data.HealthResponse
 import com.antigravity.launcher.data.McpListResponse
 import com.antigravity.launcher.data.McpPatchRequest
@@ -118,6 +120,32 @@ class BridgeClient {
 
     suspend fun getWorkspaces(host: String, port: Int, token: String): Result<WorkspacesResponse> =
         getJson("${BridgeFormatting.httpBaseUrl(host, port)}/api/workspaces", token)
+
+    suspend fun createWorkspace(
+        host: String,
+        port: Int,
+        token: String,
+        name: String,
+        initGit: Boolean = true
+    ): Result<CreateWorkspaceResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(CreateWorkspaceRequest(name = name, initGit = initGit))
+                .toRequestBody(jsonMediaType)
+            val request = Request.Builder()
+                .url(BridgeFormatting.buildEndpointUrl(host, port, "api", "workspaces"))
+                .header("Authorization", "Bearer $token")
+                .post(payload)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorDetail(text, response.code))
+                }
+                json.decodeFromString<CreateWorkspaceResponse>(text)
+            }
+        }
+    }
 
     suspend fun getSessions(
         host: String,

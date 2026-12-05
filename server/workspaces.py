@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+
+WORKSPACE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
 
 @dataclass(frozen=True)
@@ -140,4 +143,86 @@ def validate_workspace_path(requested: str | None, allowed: list[Path]) -> Path:
 
     raise PermissionError(
         f"Workspace '{candidate}' is not inside ALLOWED_WORKSPACES."
+    )
+
+
+def _persist_workspace_in_env(env_file: Path, new_path: Path) -> None:
+    """Append new_path to ALLOWED_WORKSPACES in server/.env if present."""
+    if not env_file.is_file():
+        return
+    try:
+        lines = env_file.read_text(encoding="utf-8").splitlines()
+        updated = False
+        new_str = str(new_path)
+        for idx, line in enumerate(lines):
+            if line.startswith("ALLOWED_WORKSPACES="):
+                raw = line.split("=", 1)[1].strip()
+                existing = [p.strip() for p in raw.split(",") if p.strip()]
+                if new_str not in existing:
+                    existing.append(new_str)
+                lines[idx] = "ALLOWED_WORKSPACES=" + ",".join(existing)
+                updated = True
+                break
+        if not updated:
+            lines.append(f"ALLOWED_WORKSPACES={new_str}")
+        env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+async def create_new_workspace(
+    *,
+    name: str,
+    allowed: list[Path],
+    init_git: bool = True,
+    env_file: Path | None = None,
+) -> WorkspaceInfo:
+    """Create a new project directory safely under the base projects root and register it."""
+    cleaned = name.strip()
+    if not WORKSPACE_NAME_RE.match(cleaned):
+        raise ValueError("اسم المشروع يجب أن يحتوي حروفاً إنجليزية وأرقاماً أو - _ . فقط (بدون مسافات).")
+
+    if not allowed:
+        raise ValueError("No ALLOWED_WORKSPACES configured on the server.")
+
+    first_root = allowed[0].expanduser().resolve()
+    # If first_root is itself a git repo (e.g. /root/projects/app), create sibling under its parent (/root/projects)
+    base_parent = first_root.parent if (first_root / ".git").exists() else first_root
+    target = (base_parent / cleaned).resolve()
+    target.relative_to(base_parent)
+
+    if target.exists():
+        raise ValueError(f"المشروع '{cleaned}' موجود بالفعل.")
+
+    target.mkdir(parents=True, exist_ok=False)
+
+    is_git = False
+    branch: str | None = None
+    if init_git:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "git",
+                "init",
+                cwd=str(target),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            is_git, branch = await _detect_git_branch_async(target)
+        except (FileNotFoundError, OSError, asyncio.TimeoutError):
+            pass
+
+    if target not in [p.expanduser().resolve() for p in allowed]:
+        allowed.append(target)
+
+    if env_file is not None:
+        _persist_workspace_in_env(env_file, target)
+
+    return WorkspaceInfo(
+        name=target.name,
+        path=str(target),
+        exists=True,
+        is_git_repo=is_git,
+        git_branch=branch,
     )
