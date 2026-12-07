@@ -313,7 +313,7 @@ fun ImportGitHubDialog(
                             Text(
                                 text = error,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = CosmicColors.Error
+                                color = CosmicColors.Danger
                             )
                         }
                         !authenticated -> {
