@@ -22,12 +22,19 @@ from pydantic import BaseModel, Field
 from agy_service import AgyService
 from auth import authenticate_websocket, require_bearer_auth
 from config import Settings, resolve_available_port, validate_tailscale_host
+from github_manager import GitHubError, GitHubManager, normalize_github_repo
 from mcp_manager import McpConfigError, McpManager
 from session_manager import ChatSession, SessionManager
 from skills_manager import SkillConfigError, SkillsManager
-from workspaces import create_new_workspace, list_allowed_workspaces_async, validate_workspace_path
+from workspaces import (
+    create_new_workspace,
+    list_allowed_workspaces_async,
+    register_workspace,
+    resolve_new_workspace_target,
+    validate_workspace_path,
+)
 
-SERVER_VERSION = "1.5.0"
+SERVER_VERSION = "1.6.0"
 AGY_PROBE_CACHE_TTL_SECONDS = 60.0
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
 SAFE_UPLOAD_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
@@ -68,6 +75,22 @@ class UploadFileRequest(BaseModel):
 class CreateWorkspaceRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=64, description="New project folder name")
     init_git: bool = Field(default=True, description="Initialize a git repository inside the new folder")
+    create_github_repo: bool = Field(default=False, description="Also create a GitHub repo and push initial commit")
+    github_private: bool = Field(default=True, description="Create GitHub repo as private when create_github_repo=true")
+    github_description: str = Field(default="", max_length=350, description="Optional GitHub repository description")
+
+
+class ImportGithubWorkspaceRequest(BaseModel):
+    repo_url: str = Field(..., min_length=3, max_length=300, description="GitHub repo URL or owner/repo")
+    folder_name: str | None = Field(default=None, max_length=64, description="Optional custom local folder name")
+    branch: str | None = Field(default=None, max_length=120, description="Optional branch to clone")
+
+
+class PublishGithubWorkspaceRequest(BaseModel):
+    workspace: str = Field(..., min_length=1, description="Existing workspace path to publish to GitHub")
+    repo_name: str | None = Field(default=None, max_length=64, description="Optional GitHub repo name (defaults to folder name)")
+    private: bool = Field(default=True, description="Whether the new GitHub repository should be private")
+    description: str = Field(default="", max_length=350, description="Optional GitHub repository description")
 
 
 class SkillUpsertRequest(BaseModel):
@@ -171,6 +194,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.mcp_manager = McpManager(app_settings.mcp_config_path)
     app.state.skills_manager = SkillsManager(app_settings.mcp_config_path.parent / "skills")
+    app.state.github_manager = GitHubManager(app_settings.mcp_config_path)
 
     async def _get_agy_info(force: bool = False) -> dict[str, Any]:
         now = time.time()
@@ -217,19 +241,167 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/workspaces", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_bearer_auth)])
     async def create_workspace_http(body: CreateWorkspaceRequest) -> dict[str, Any]:
         env_file = Path(__file__).resolve().parent / ".env"
+        gh: GitHubManager = app.state.github_manager
+        github_url: str | None = None
+
+        # Validate local target before creating a remote GitHub repo so we don't leave orphans
+        if body.create_github_repo:
+            try:
+                resolve_new_workspace_target(body.name, app.state.settings.allowed_workspaces)
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+            try:
+                remote_repo = await gh.create_remote_repo(
+                    name=body.name.strip(),
+                    private=body.github_private,
+                    description=body.github_description,
+                )
+            except GitHubError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc))
+            github_url = remote_repo.get("html_url")
+            remote_clone_url = remote_repo.get("clone_url") or ""
+        else:
+            remote_clone_url = ""
+
         try:
             created = await create_new_workspace(
                 name=body.name,
                 allowed=app.state.settings.allowed_workspaces,
-                init_git=body.init_git,
+                init_git=body.init_git or body.create_github_repo,
                 env_file=env_file if env_file.is_file() else None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+        if body.create_github_repo and remote_clone_url:
+            try:
+                await gh.ensure_git_and_push(
+                    workspace_path=Path(created.path),
+                    clone_url=remote_clone_url,
+                    project_name=created.name,
+                )
+                created = await register_workspace(
+                    Path(created.path),
+                    app.state.settings.allowed_workspaces,
+                    env_file=env_file if env_file.is_file() else None,
+                )
+            except GitHubError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
         items = await list_allowed_workspaces_async(app.state.settings.allowed_workspaces)
         return {
             "workspace": asdict(created),
             "workspaces": [asdict(item) for item in items],
+            "github_url": github_url,
+        }
+
+    # ------------------------------------------------------------------
+    # 2b. GitHub Integration (Status, List Repos, Import, Publish)
+    # ------------------------------------------------------------------
+    @app.get("/api/github/status", dependencies=[Depends(require_bearer_auth)])
+    async def github_status() -> dict[str, Any]:
+        gh: GitHubManager = app.state.github_manager
+        return await gh.get_status()
+
+    @app.get("/api/github/repos", dependencies=[Depends(require_bearer_auth)])
+    async def github_repos(
+        query: str = Query(default="", max_length=120),
+        page: int = Query(default=1, ge=1, le=20),
+        per_page: int = Query(default=40, ge=1, le=100),
+    ) -> dict[str, Any]:
+        gh: GitHubManager = app.state.github_manager
+        existing_ws = await list_allowed_workspaces_async(app.state.settings.allowed_workspaces)
+        existing_names = {w.name for w in existing_ws}
+        existing_remotes = {w.git_remote_url for w in existing_ws if w.git_remote_url}
+        try:
+            return await gh.list_repos(
+                query=query,
+                page=page,
+                per_page=per_page,
+                existing_names=existing_names,
+                existing_remotes=existing_remotes,
+            )
+        except GitHubError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    @app.post(
+        "/api/workspaces/import-github",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def import_github_workspace_http(body: ImportGithubWorkspaceRequest) -> dict[str, Any]:
+        gh: GitHubManager = app.state.github_manager
+        env_file = Path(__file__).resolve().parent / ".env"
+        try:
+            _, repo_name, _ = normalize_github_repo(body.repo_url)
+        except GitHubError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+        desired_name = (body.folder_name or repo_name).strip()
+        try:
+            target = resolve_new_workspace_target(desired_name, app.state.settings.allowed_workspaces)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+        try:
+            clone_url = await gh.clone_repo(
+                repo_url=body.repo_url,
+                target_dir=target,
+                branch=body.branch,
+            )
+        except GitHubError as exc:
+            if target.exists():
+                shutil.rmtree(target, ignore_errors=True)
+            raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+        imported = await register_workspace(
+            target,
+            app.state.settings.allowed_workspaces,
+            env_file=env_file if env_file.is_file() else None,
+        )
+        items = await list_allowed_workspaces_async(app.state.settings.allowed_workspaces)
+        return {
+            "workspace": asdict(imported),
+            "workspaces": [asdict(item) for item in items],
+            "github_url": clone_url.removesuffix(".git"),
+        }
+
+    @app.post("/api/workspaces/publish-github", dependencies=[Depends(require_bearer_auth)])
+    async def publish_github_workspace_http(body: PublishGithubWorkspaceRequest) -> dict[str, Any]:
+        gh: GitHubManager = app.state.github_manager
+        env_file = Path(__file__).resolve().parent / ".env"
+        try:
+            ws_path = validate_workspace_path(body.workspace, app.state.settings.allowed_workspaces)
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+        repo_name = (body.repo_name or ws_path.name).strip()
+        try:
+            remote_repo = await gh.create_remote_repo(
+                name=repo_name,
+                private=body.private,
+                description=body.description,
+            )
+            await gh.ensure_git_and_push(
+                workspace_path=ws_path,
+                clone_url=remote_repo["clone_url"],
+                project_name=repo_name,
+            )
+        except GitHubError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+        updated_ws = await register_workspace(
+            ws_path,
+            app.state.settings.allowed_workspaces,
+            env_file=env_file if env_file.is_file() else None,
+        )
+        items = await list_allowed_workspaces_async(app.state.settings.allowed_workspaces)
+        return {
+            "workspace": asdict(updated_ws),
+            "workspaces": [asdict(item) for item in items],
+            "github_url": remote_repo.get("html_url"),
         }
 
     # ------------------------------------------------------------------

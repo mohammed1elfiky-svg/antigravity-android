@@ -914,3 +914,200 @@ def test_create_new_workspace_endpoint(test_env):
     # Invalid name rejected
     bad = client.post("/api/workspaces", headers=AUTH_HEADERS, json={"name": "../hack"})
     assert bad.status_code == 400
+
+
+def test_github_url_normalization_and_validation():
+    from github_manager import GitHubError, normalize_github_repo
+
+    assert normalize_github_repo("octocat/hello-world") == (
+        "octocat",
+        "hello-world",
+        "https://github.com/octocat/hello-world.git",
+    )
+    assert normalize_github_repo("https://github.com/octocat/hello-world/") == (
+        "octocat",
+        "hello-world",
+        "https://github.com/octocat/hello-world.git",
+    )
+    assert normalize_github_repo("git@github.com:octocat/hello-world.git") == (
+        "octocat",
+        "hello-world",
+        "https://github.com/octocat/hello-world.git",
+    )
+
+    for bad_url in [
+        "--upload-pack=evil",
+        "https://evil.example.com/a/b",
+        "../secret/repo",
+        "not-a-repo",
+    ]:
+        with pytest.raises(GitHubError):
+            normalize_github_repo(bad_url)
+
+
+def test_github_import_create_and_publish_endpoints(test_env, tmp_path):
+    import subprocess
+
+    client: TestClient = test_env["client"]
+    app = client.app
+    gh = app.state.github_manager
+
+    # Auth required on GitHub endpoints
+    assert client.get("/api/github/status").status_code == 401
+    assert client.get("/api/github/repos").status_code == 401
+    assert client.post("/api/workspaces/import-github", json={"repo_url": "a/b"}).status_code == 401
+    assert client.post("/api/workspaces/publish-github", json={"workspace": "/tmp"}).status_code == 401
+
+    # Mock GitHub status & repos list
+    async def fake_status():
+        return {"authenticated": True, "username": "octocat", "avatar_url": None, "source": "gh"}
+
+    async def fake_list_repos(**kwargs):
+        existing_names = kwargs.get("existing_names") or set()
+        return {
+            "authenticated": True,
+            "username": "octocat",
+            "source": "gh",
+            "count": 1,
+            "repos": [
+                {
+                    "name": "demo-repo",
+                    "full_name": "octocat/demo-repo",
+                    "description": "Demo project",
+                    "html_url": "https://github.com/octocat/demo-repo",
+                    "clone_url": "https://github.com/octocat/demo-repo.git",
+                    "private": False,
+                    "default_branch": "main",
+                    "language": "Python",
+                    "updated_at": "2026-12-07T00:00:00Z",
+                    "already_imported": "demo-repo" in existing_names,
+                }
+            ],
+        }
+
+    # Create a real local bare repo to test actual git clone & push flows safely offline
+    bare_origin = tmp_path / "bare-demo-repo.git"
+    subprocess.run(["git", "init", "--bare", str(bare_origin)], check=True, capture_output=True)
+
+    async def fake_clone_repo(*, repo_url: str, target_dir, branch=None):
+        subprocess.run(["git", "clone", str(bare_origin), str(target_dir)], check=True, capture_output=True)
+        return "https://github.com/octocat/demo-repo.git"
+
+    bare_published = tmp_path / "bare-published.git"
+    subprocess.run(["git", "init", "--bare", str(bare_published)], check=True, capture_output=True)
+
+    async def fake_create_remote_repo(*, name: str, private: bool = True, description: str = ""):
+        return {
+            "name": name,
+            "full_name": f"octocat/{name}",
+            "html_url": f"https://github.com/octocat/{name}",
+            "clone_url": str(bare_published),
+            "private": private,
+        }
+
+    gh.get_status = fake_status
+    gh.list_repos = fake_list_repos
+    gh.clone_repo = fake_clone_repo
+    gh.create_remote_repo = fake_create_remote_repo
+
+    # 1. GET /api/github/status & /api/github/repos
+    st = client.get("/api/github/status", headers=AUTH_HEADERS)
+    assert st.status_code == 200
+    assert st.json()["username"] == "octocat"
+
+    repos_resp = client.get("/api/github/repos", headers=AUTH_HEADERS)
+    assert repos_resp.status_code == 200
+    assert repos_resp.json()["repos"][0]["already_imported"] is False
+
+    # 2. POST /api/workspaces/import-github
+    imp = client.post(
+        "/api/workspaces/import-github",
+        headers=AUTH_HEADERS,
+        json={"repo_url": "octocat/demo-repo"},
+    )
+    assert imp.status_code == 201
+    imp_body = imp.json()
+    assert imp_body["workspace"]["name"] == "demo-repo"
+    assert imp_body["workspace"]["is_git_repo"] is True
+    assert imp_body["github_url"] == "https://github.com/octocat/demo-repo"
+
+    # Duplicate import rejected
+    dup = client.post(
+        "/api/workspaces/import-github",
+        headers=AUTH_HEADERS,
+        json={"repo_url": "octocat/demo-repo"},
+    )
+    assert dup.status_code == 400
+
+    # Path traversal in folder_name rejected
+    bad_folder = client.post(
+        "/api/workspaces/import-github",
+        headers=AUTH_HEADERS,
+        json={"repo_url": "octocat/demo-repo", "folder_name": "../escape"},
+    )
+    assert bad_folder.status_code == 400
+
+    # Now repos list marks demo-repo as already_imported
+    repos_after = client.get("/api/github/repos", headers=AUTH_HEADERS)
+    assert repos_after.json()["repos"][0]["already_imported"] is True
+
+    # 3. POST /api/workspaces with create_github_repo=True
+    created_gh = client.post(
+        "/api/workspaces",
+        headers=AUTH_HEADERS,
+        json={
+            "name": "brand-new-gh-app",
+            "init_git": True,
+            "create_github_repo": True,
+            "github_private": True,
+            "github_description": "Created from phone",
+        },
+    )
+    assert created_gh.status_code == 201
+    cbody = created_gh.json()
+    assert cbody["workspace"]["name"] == "brand-new-gh-app"
+    assert cbody["workspace"]["is_git_repo"] is True
+    assert cbody["workspace"]["git_remote_url"] == str(bare_published)
+    assert cbody["github_url"] == "https://github.com/octocat/brand-new-gh-app"
+
+    # 4. POST /api/workspaces/publish-github on an existing local workspace
+    local_only = client.post(
+        "/api/workspaces",
+        headers=AUTH_HEADERS,
+        json={"name": "local-only-app", "init_git": False},
+    )
+    assert local_only.status_code == 201
+    local_ws_path = local_only.json()["workspace"]["path"]
+
+    bare_published_2 = tmp_path / "bare-published-2.git"
+    subprocess.run(["git", "init", "--bare", str(bare_published_2)], check=True, capture_output=True)
+
+    async def fake_create_remote_repo_2(*, name: str, private: bool = True, description: str = ""):
+        return {
+            "name": name,
+            "full_name": f"octocat/{name}",
+            "html_url": f"https://github.com/octocat/{name}",
+            "clone_url": str(bare_published_2),
+            "private": private,
+        }
+
+    gh.create_remote_repo = fake_create_remote_repo_2
+
+    pub = client.post(
+        "/api/workspaces/publish-github",
+        headers=AUTH_HEADERS,
+        json={"workspace": local_ws_path, "private": False, "description": "Published!"},
+    )
+    assert pub.status_code == 200
+    pub_body = pub.json()
+    assert pub_body["workspace"]["is_git_repo"] is True
+    assert pub_body["workspace"]["git_remote_url"] == str(bare_published_2)
+    assert pub_body["github_url"] == "https://github.com/octocat/local-only-app"
+
+    # Publishing outside ALLOWED_WORKSPACES rejected with 403
+    forbidden_pub = client.post(
+        "/api/workspaces/publish-github",
+        headers=AUTH_HEADERS,
+        json={"workspace": "/etc"},
+    )
+    assert forbidden_pub.status_code == 403

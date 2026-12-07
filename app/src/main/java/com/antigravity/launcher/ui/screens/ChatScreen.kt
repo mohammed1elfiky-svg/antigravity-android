@@ -35,6 +35,8 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
@@ -98,8 +100,11 @@ import com.antigravity.launcher.data.ConnectionState
 import com.antigravity.launcher.data.DefaultData
 import com.antigravity.launcher.data.WorkspaceDto
 import com.antigravity.launcher.ui.MainUiState
+import com.antigravity.launcher.ui.components.CreateProjectDialog
+import com.antigravity.launcher.ui.components.ImportGitHubDialog
 import com.antigravity.launcher.ui.components.LiveActivityCard
 import com.antigravity.launcher.ui.components.MarkdownContent
+import com.antigravity.launcher.ui.components.PublishToGitHubDialog
 import com.antigravity.launcher.ui.components.SessionsPickerDialog
 import com.antigravity.launcher.ui.theme.CosmicColors
 import kotlinx.coroutines.launch
@@ -119,7 +124,23 @@ fun ChatScreen(
     onSend: () -> Unit,
     onCancelTask: () -> Unit,
     onSelectWorkspace: (String) -> Unit,
-    onCreateWorkspace: (name: String, initGit: Boolean) -> Unit,
+    onCreateWorkspace: (
+        name: String,
+        initGit: Boolean,
+        createGithubRepo: Boolean,
+        githubPrivate: Boolean,
+        githubDescription: String,
+        onDone: (Boolean) -> Unit
+    ) -> Unit,
+    onLoadGithubRepos: (query: String) -> Unit,
+    onImportGithubWorkspace: (repoUrl: String, folderName: String?, onDone: (Boolean) -> Unit) -> Unit,
+    onPublishWorkspaceToGithub: (
+        workspacePath: String,
+        repoName: String,
+        private: Boolean,
+        description: String,
+        onDone: (Boolean) -> Unit
+    ) -> Unit,
     onSelectModel: (String) -> Unit,
     onSelectThinkingLevel: (String) -> Unit,
     onNewSession: () -> Unit,
@@ -134,6 +155,8 @@ fun ChatScreen(
     val scope = rememberCoroutineScope()
     var showControlsSheet by remember { mutableStateOf(false) }
     var showCreateWorkspaceDialog by remember { mutableStateOf(false) }
+    var showImportGithubDialog by remember { mutableStateOf(false) }
+    var publishTargetWorkspace by remember { mutableStateOf<WorkspaceDto?>(null) }
     var showAttachMenu by remember { mutableStateOf(false) }
     var showSlashMenu by remember { mutableStateOf(false) }
     var showSessionsDialog by remember { mutableStateOf(false) }
@@ -750,29 +773,47 @@ fun ChatScreen(
 
                 HorizontalDivider(color = CosmicColors.Border)
 
-                // Workspaces Section + Create New Project button
+                // Workspaces Section + Create New Project & Import GitHub buttons
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text("المشروع (Workspace)", style = MaterialTheme.typography.titleSmall, color = CosmicColors.Secondary)
-                    TextButton(
-                        onClick = {
-                            showControlsSheet = false
-                            showCreateWorkspaceDialog = true
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("مشروع جديد", fontSize = 12.sp)
+                        TextButton(
+                            onClick = {
+                                showControlsSheet = false
+                                showImportGithubDialog = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("استيراد GitHub", fontSize = 12.sp)
+                        }
+                        TextButton(
+                            onClick = {
+                                showControlsSheet = false
+                                showCreateWorkspaceDialog = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("مشروع جديد", fontSize = 12.sp)
+                        }
                     }
                 }
                 if (uiState.workspaces.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         uiState.workspaces.forEach { ws: WorkspaceDto ->
                             val selected = ws.path == activeWorkspace?.path
+                            val hasRemote = !ws.gitRemoteUrl.isNullOrBlank()
+                            val isGithubRemote = ws.gitRemoteUrl?.contains("github.com", ignoreCase = true) == true
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = if (selected) CosmicColors.Primary.copy(alpha = 0.22f) else CosmicColors.SurfaceVariant,
@@ -786,7 +827,7 @@ fun ChatScreen(
                                     }
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
@@ -800,8 +841,39 @@ fun ChatScreen(
                                         text = ws.name,
                                         style = MaterialTheme.typography.labelLarge,
                                         color = CosmicColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
                                     )
+                                    if (isGithubRemote) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = CosmicColors.Primary.copy(alpha = 0.2f)
+                                        ) {
+                                            Text(
+                                                text = "GH",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.sp,
+                                                color = CosmicColors.Primary,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    } else if (!hasRemote) {
+                                        IconButton(
+                                            onClick = {
+                                                showControlsSheet = false
+                                                publishTargetWorkspace = ws
+                                            },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.CloudUpload,
+                                                contentDescription = "نشر على GitHub",
+                                                tint = CosmicColors.Secondary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
                                     if (!ws.gitBranch.isNullOrBlank()) {
                                         Surface(
                                             shape = RoundedCornerShape(6.dp),
@@ -890,45 +962,50 @@ fun ChatScreen(
     }
 
     if (showCreateWorkspaceDialog) {
-        var projectName by remember { mutableStateOf("") }
-        var initGit by remember { mutableStateOf(true) }
-        AlertDialog(
-            onDismissRequest = { showCreateWorkspaceDialog = false },
-            containerColor = CosmicColors.Surface,
-            title = { Text("إنشاء مشروع جديد") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = projectName,
-                        onValueChange = { projectName = it.replace(" ", "-") },
-                        label = { Text("اسم المشروع (إنجليزي بدون مسافات)") },
-                        placeholder = { Text("my-new-project") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("تهيئة مستودع Git تلقائياً (git init)", style = MaterialTheme.typography.bodySmall)
-                        Switch(checked = initGit, onCheckedChange = { initGit = it })
-                    }
+        CreateProjectDialog(
+            isBusy = uiState.githubBusyAction,
+            onDismiss = { showCreateWorkspaceDialog = false },
+            onCreate = { cleaned, initGit, createGithubRepo, githubPrivate, githubDescription ->
+                onCreateWorkspace(
+                    cleaned,
+                    initGit,
+                    createGithubRepo,
+                    githubPrivate,
+                    githubDescription
+                ) { ok ->
+                    if (ok) showCreateWorkspaceDialog = false
+                }
+            }
+        )
+    }
+
+    if (showImportGithubDialog) {
+        ImportGitHubDialog(
+            authenticated = uiState.githubAuthenticated,
+            username = uiState.githubUsername,
+            repos = uiState.githubRepos,
+            isLoading = uiState.githubReposLoading,
+            error = uiState.githubReposError,
+            isBusy = uiState.githubBusyAction,
+            onLoadRepos = onLoadGithubRepos,
+            onImportRepo = { repoUrl, folderName ->
+                onImportGithubWorkspace(repoUrl, folderName) { ok ->
+                    if (ok) showImportGithubDialog = false
                 }
             },
-            confirmButton = {
-                Button(
-                    enabled = projectName.isNotBlank(),
-                    onClick = {
-                        val cleaned = projectName.trim()
-                        showCreateWorkspaceDialog = false
-                        onCreateWorkspace(cleaned, initGit)
-                    }
-                ) { Text("إنشاء وفتح") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCreateWorkspaceDialog = false }) { Text("إلغاء") }
+            onDismiss = { showImportGithubDialog = false }
+        )
+    }
+
+    publishTargetWorkspace?.let { targetWs ->
+        PublishToGitHubDialog(
+            workspace = targetWs,
+            isBusy = uiState.githubBusyAction,
+            onDismiss = { publishTargetWorkspace = null },
+            onPublish = { repoName, isPrivate, description ->
+                onPublishWorkspaceToGithub(targetWs.path, repoName, isPrivate, description) { ok ->
+                    if (ok) publishTargetWorkspace = null
+                }
             }
         )
     }

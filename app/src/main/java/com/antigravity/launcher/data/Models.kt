@@ -108,7 +108,8 @@ data class WorkspaceDto(
     val path: String,
     val exists: Boolean = true,
     @SerialName("is_git_repo") val isGitRepo: Boolean = false,
-    @SerialName("git_branch") val gitBranch: String? = null
+    @SerialName("git_branch") val gitBranch: String? = null,
+    @SerialName("git_remote_url") val gitRemoteUrl: String? = null
 )
 
 @Serializable
@@ -120,13 +121,55 @@ data class WorkspacesResponse(
 @Serializable
 data class CreateWorkspaceRequest(
     val name: String,
-    @SerialName("init_git") val initGit: Boolean = true
+    @SerialName("init_git") val initGit: Boolean = true,
+    @SerialName("create_github_repo") val createGithubRepo: Boolean = false,
+    @SerialName("github_private") val githubPrivate: Boolean = true,
+    @SerialName("github_description") val githubDescription: String = ""
 )
 
 @Serializable
 data class CreateWorkspaceResponse(
     val workspace: WorkspaceDto,
-    val workspaces: List<WorkspaceDto> = emptyList()
+    val workspaces: List<WorkspaceDto> = emptyList(),
+    @SerialName("github_url") val githubUrl: String? = null
+)
+
+@Serializable
+data class GitHubRepoDto(
+    val name: String,
+    @SerialName("full_name") val fullName: String,
+    val description: String = "",
+    @SerialName("html_url") val htmlUrl: String = "",
+    @SerialName("clone_url") val cloneUrl: String = "",
+    val private: Boolean = false,
+    @SerialName("default_branch") val defaultBranch: String = "main",
+    val language: String? = null,
+    @SerialName("updated_at") val updatedAt: String = "",
+    @SerialName("already_imported") val alreadyImported: Boolean = false
+)
+
+@Serializable
+data class GitHubReposResponse(
+    val authenticated: Boolean = false,
+    val username: String? = null,
+    val source: String? = null,
+    val count: Int = 0,
+    val repos: List<GitHubRepoDto> = emptyList()
+)
+
+@Serializable
+data class ImportGithubWorkspaceRequest(
+    @SerialName("repo_url") val repoUrl: String,
+    @SerialName("folder_name") val folderName: String? = null,
+    val branch: String? = null
+)
+
+@Serializable
+data class PublishGithubWorkspaceRequest(
+    val workspace: String,
+    @SerialName("repo_name") val repoName: String? = null,
+    val private: Boolean = true,
+    val description: String = ""
 )
 
 @Serializable

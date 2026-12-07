@@ -264,8 +264,37 @@ fun AntigravityApp(
                             viewModel.selectWorkspace(it)
                             showMessage("تم تبديل المشروع وتحميل آخر محادثاته")
                         },
-                        onCreateWorkspace = { name, initGit ->
-                            viewModel.createWorkspace(name, initGit) { _, msg -> showMessage(msg) }
+                        onCreateWorkspace = { name, initGit, createGithubRepo, githubPrivate, githubDescription, onDone ->
+                            viewModel.createWorkspace(
+                                name = name,
+                                initGit = initGit,
+                                createGithubRepo = createGithubRepo,
+                                githubPrivate = githubPrivate,
+                                githubDescription = githubDescription
+                            ) { ok, msg ->
+                                showMessage(msg)
+                                onDone(ok)
+                            }
+                        },
+                        onLoadGithubRepos = { query ->
+                            viewModel.loadGithubRepos(query)
+                        },
+                        onImportGithubWorkspace = { repoUrl, folderName, onDone ->
+                            viewModel.importGithubWorkspace(repoUrl, folderName) { ok, msg ->
+                                showMessage(msg)
+                                onDone(ok)
+                            }
+                        },
+                        onPublishWorkspaceToGithub = { workspacePath, repoName, isPrivate, description, onDone ->
+                            viewModel.publishWorkspaceToGithub(
+                                workspacePath = workspacePath,
+                                repoName = repoName,
+                                private = isPrivate,
+                                description = description
+                            ) { ok, msg ->
+                                showMessage(msg)
+                                onDone(ok)
+                            }
                         },
                         onSelectModel = { viewModel.selectModel(it) },
                         onSelectThinkingLevel = { viewModel.selectThinkingLevel(it) },

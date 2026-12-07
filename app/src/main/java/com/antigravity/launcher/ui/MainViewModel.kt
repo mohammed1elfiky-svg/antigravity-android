@@ -13,6 +13,7 @@ import com.antigravity.launcher.data.ChatMessage
 import com.antigravity.launcher.data.ChatRole
 import com.antigravity.launcher.data.ConnectionState
 import com.antigravity.launcher.data.DefaultData
+import com.antigravity.launcher.data.GitHubRepoDto
 import com.antigravity.launcher.data.HealthResponse
 import com.antigravity.launcher.data.LiveActivityItem
 import com.antigravity.launcher.data.McpListResponse
@@ -82,6 +83,13 @@ data class MainUiState(
     val skillsResponse: SkillsListResponse? = null,
     val skillsLoading: Boolean = false,
     val skillsError: String? = null,
+    // GitHub projects state
+    val githubAuthenticated: Boolean = false,
+    val githubUsername: String? = null,
+    val githubRepos: List<GitHubRepoDto> = emptyList(),
+    val githubReposLoading: Boolean = false,
+    val githubReposError: String? = null,
+    val githubBusyAction: Boolean = false,
     // One-shot banner/toast from external intents (deep links / share)
     val pendingNotice: String? = null
 )
@@ -806,7 +814,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun createWorkspace(name: String, initGit: Boolean, onResult: (Boolean, String) -> Unit) {
+    fun createWorkspace(
+        name: String,
+        initGit: Boolean,
+        createGithubRepo: Boolean = false,
+        githubPrivate: Boolean = true,
+        githubDescription: String = "",
+        onResult: (Boolean, String) -> Unit
+    ) {
         val settings = _uiState.value.settings
         val trimmed = name.trim()
         if (!settings.isServerConfigured) {
@@ -818,13 +833,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
+            _uiState.update { it.copy(githubBusyAction = true) }
             val res = bridgeClient.createWorkspace(
                 host = settings.serverHost,
                 port = settings.serverPort,
                 token = settings.authToken,
                 name = trimmed,
-                initGit = initGit
+                initGit = initGit,
+                createGithubRepo = createGithubRepo,
+                githubPrivate = githubPrivate,
+                githubDescription = githubDescription
             )
+            _uiState.update { it.copy(githubBusyAction = false) }
             res.fold(
                 onSuccess = { created ->
                     _uiState.update { state ->
@@ -836,10 +856,139 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     repository.updateSettings { it.copy(selectedWorkspace = created.workspace.path) }
                     startNewSession()
                     refreshSkills()
-                    onResult(true, "تم إنشاء المشروع '${created.workspace.name}' وفتحه بنجاح")
+                    val msg = if (!created.githubUrl.isNullOrBlank()) {
+                        "تم إنشاء المشروع '${created.workspace.name}' ورفعه إلى GitHub بنجاح"
+                    } else {
+                        "تم إنشاء المشروع '${created.workspace.name}' وفتحه بنجاح"
+                    }
+                    onResult(true, msg)
                 },
                 onFailure = { err ->
                     onResult(false, err.localizedMessage ?: "فشل إنشاء المشروع")
+                }
+            )
+        }
+    }
+
+    fun loadGithubRepos(query: String = "") {
+        val settings = _uiState.value.settings
+        if (!settings.isServerConfigured) {
+            _uiState.update { it.copy(githubReposError = "اضبط اتصال السيرفر أولاً", githubReposLoading = false) }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(githubReposLoading = true, githubReposError = null) }
+            val res = bridgeClient.getGithubRepos(
+                host = settings.serverHost,
+                port = settings.serverPort,
+                token = settings.authToken,
+                query = query
+            )
+            res.fold(
+                onSuccess = { payload ->
+                    _uiState.update { state ->
+                        state.copy(
+                            githubAuthenticated = payload.authenticated,
+                            githubUsername = payload.username,
+                            githubRepos = payload.repos,
+                            githubReposLoading = false,
+                            githubReposError = null
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update { state ->
+                        state.copy(
+                            githubReposLoading = false,
+                            githubReposError = err.localizedMessage ?: "تعذّر جلب مستودعات GitHub"
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun importGithubWorkspace(
+        repoUrl: String,
+        folderName: String? = null,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        val settings = _uiState.value.settings
+        val trimmedUrl = repoUrl.trim()
+        if (!settings.isServerConfigured) {
+            onResult(false, "اضبط اتصال السيرفر أولاً")
+            return
+        }
+        if (trimmedUrl.isBlank()) {
+            onResult(false, "أدخل رابط مستودع GitHub أو اختر مستودعاً")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(githubBusyAction = true) }
+            val res = bridgeClient.importGithubWorkspace(
+                host = settings.serverHost,
+                port = settings.serverPort,
+                token = settings.authToken,
+                repoUrl = trimmedUrl,
+                folderName = folderName
+            )
+            _uiState.update { it.copy(githubBusyAction = false) }
+            res.fold(
+                onSuccess = { imported ->
+                    _uiState.update { state ->
+                        state.copy(
+                            workspaces = imported.workspaces.ifEmpty { state.workspaces + imported.workspace },
+                            settings = state.settings.copy(selectedWorkspace = imported.workspace.path)
+                        )
+                    }
+                    repository.updateSettings { it.copy(selectedWorkspace = imported.workspace.path) }
+                    startNewSession()
+                    refreshSkills()
+                    onResult(true, "تم استيراد '${imported.workspace.name}' من GitHub وفتحه بنجاح")
+                },
+                onFailure = { err ->
+                    onResult(false, err.localizedMessage ?: "فشل استيراد المشروع من GitHub")
+                }
+            )
+        }
+    }
+
+    fun publishWorkspaceToGithub(
+        workspacePath: String,
+        repoName: String?,
+        private: Boolean,
+        description: String,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        val settings = _uiState.value.settings
+        if (!settings.isServerConfigured) {
+            onResult(false, "اضبط اتصال السيرفر أولاً")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(githubBusyAction = true) }
+            val res = bridgeClient.publishWorkspaceToGithub(
+                host = settings.serverHost,
+                port = settings.serverPort,
+                token = settings.authToken,
+                workspace = workspacePath,
+                repoName = repoName,
+                private = private,
+                description = description
+            )
+            _uiState.update { it.copy(githubBusyAction = false) }
+            res.fold(
+                onSuccess = { published ->
+                    _uiState.update { state ->
+                        state.copy(
+                            workspaces = published.workspaces.ifEmpty { state.workspaces }
+                        )
+                    }
+                    val urlSuffix = published.githubUrl?.let { " ($it)" } ?: ""
+                    onResult(true, "تم رفع المشروع '${published.workspace.name}' إلى GitHub بنجاح$urlSuffix")
+                },
+                onFailure = { err ->
+                    onResult(false, err.localizedMessage ?: "فشل رفع المشروع إلى GitHub")
                 }
             )
         }

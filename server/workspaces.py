@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 WORKSPACE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+REMOTE_CREDS_RE = re.compile(r"(https?://)([^/@\s]+)@")
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,54 @@ class WorkspaceInfo:
     exists: bool
     is_git_repo: bool
     git_branch: str | None
+    git_remote_url: str | None = None
+
+
+def _sanitize_remote_url(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    return REMOTE_CREDS_RE.sub(r"\1", cleaned)
+
+
+def _detect_git_remote(path: Path) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=str(path),
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        return _sanitize_remote_url(proc.stdout) if proc.returncode == 0 else None
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return None
+
+
+async def _detect_git_remote_async(path: Path) -> str | None:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            "remote",
+            "get-url",
+            "origin",
+            cwd=str(path),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return None
+        return _sanitize_remote_url(stdout_b.decode("utf-8", errors="replace")) if proc.returncode == 0 else None
+    except (FileNotFoundError, OSError):
+        return None
 
 
 def _detect_git_branch(path: Path) -> tuple[bool, str | None]:
@@ -79,6 +128,7 @@ def list_allowed_workspaces(allowed: list[Path]) -> list[WorkspaceInfo]:
 
         exists = resolved.is_dir() and os.access(resolved, os.R_OK)
         is_git, branch = _detect_git_branch(resolved) if exists else (False, None)
+        remote_url = _detect_git_remote(resolved) if (exists and is_git) else None
         results.append(
             WorkspaceInfo(
                 name=resolved.name or key,
@@ -86,6 +136,7 @@ def list_allowed_workspaces(allowed: list[Path]) -> list[WorkspaceInfo]:
                 exists=exists,
                 is_git_repo=is_git,
                 git_branch=branch,
+                git_remote_url=remote_url,
             )
         )
 
@@ -108,12 +159,14 @@ async def list_allowed_workspaces_async(allowed: list[Path]) -> list[WorkspaceIn
     async def _inspect(resolved: Path) -> WorkspaceInfo:
         exists = resolved.is_dir() and os.access(resolved, os.R_OK)
         is_git, branch = await _detect_git_branch_async(resolved) if exists else (False, None)
+        remote_url = await _detect_git_remote_async(resolved) if (exists and is_git) else None
         return WorkspaceInfo(
             name=resolved.name or str(resolved),
             path=str(resolved),
             exists=exists,
             is_git_repo=is_git,
             git_branch=branch,
+            git_remote_url=remote_url,
         )
 
     return list(await asyncio.gather(*(_inspect(p) for p in deduped)))
@@ -170,14 +223,8 @@ def _persist_workspace_in_env(env_file: Path, new_path: Path) -> None:
         pass
 
 
-async def create_new_workspace(
-    *,
-    name: str,
-    allowed: list[Path],
-    init_git: bool = True,
-    env_file: Path | None = None,
-) -> WorkspaceInfo:
-    """Create a new project directory safely under the base projects root and register it."""
+def resolve_new_workspace_target(name: str, allowed: list[Path]) -> Path:
+    """Validate name and resolve a safe non-existing target directory under the base projects root."""
     cleaned = name.strip()
     if not WORKSPACE_NAME_RE.match(cleaned):
         raise ValueError("اسم المشروع يجب أن يحتوي حروفاً إنجليزية وأرقاماً أو - _ . فقط (بدون مسافات).")
@@ -193,11 +240,45 @@ async def create_new_workspace(
 
     if target.exists():
         raise ValueError(f"المشروع '{cleaned}' موجود بالفعل.")
+    return target
 
+
+async def register_workspace(
+    target: Path,
+    allowed: list[Path],
+    env_file: Path | None = None,
+) -> WorkspaceInfo:
+    """Register an existing directory in allowed_workspaces and optionally persist to .env."""
+    resolved = target.expanduser().resolve()
+    if resolved not in [p.expanduser().resolve() for p in allowed]:
+        allowed.append(resolved)
+
+    if env_file is not None:
+        _persist_workspace_in_env(env_file, resolved)
+
+    is_git, branch = await _detect_git_branch_async(resolved)
+    remote_url = await _detect_git_remote_async(resolved) if is_git else None
+    return WorkspaceInfo(
+        name=resolved.name,
+        path=str(resolved),
+        exists=resolved.is_dir(),
+        is_git_repo=is_git,
+        git_branch=branch,
+        git_remote_url=remote_url,
+    )
+
+
+async def create_new_workspace(
+    *,
+    name: str,
+    allowed: list[Path],
+    init_git: bool = True,
+    env_file: Path | None = None,
+) -> WorkspaceInfo:
+    """Create a new project directory safely under the base projects root and register it."""
+    target = resolve_new_workspace_target(name, allowed)
     target.mkdir(parents=True, exist_ok=False)
 
-    is_git = False
-    branch: str | None = None
     if init_git:
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -209,20 +290,7 @@ async def create_new_workspace(
                 stderr=asyncio.subprocess.PIPE,
             )
             await asyncio.wait_for(proc.communicate(), timeout=5.0)
-            is_git, branch = await _detect_git_branch_async(target)
         except (FileNotFoundError, OSError, asyncio.TimeoutError):
             pass
 
-    if target not in [p.expanduser().resolve() for p in allowed]:
-        allowed.append(target)
-
-    if env_file is not None:
-        _persist_workspace_in_env(env_file, target)
-
-    return WorkspaceInfo(
-        name=target.name,
-        path=str(target),
-        exists=True,
-        is_git_repo=is_git,
-        git_branch=branch,
-    )
+    return await register_workspace(target, allowed, env_file=env_file)

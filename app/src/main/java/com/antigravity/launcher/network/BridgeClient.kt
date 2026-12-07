@@ -3,11 +3,14 @@ package com.antigravity.launcher.network
 import com.antigravity.launcher.data.CompactSessionResponse
 import com.antigravity.launcher.data.CreateWorkspaceRequest
 import com.antigravity.launcher.data.CreateWorkspaceResponse
+import com.antigravity.launcher.data.GitHubReposResponse
 import com.antigravity.launcher.data.HealthResponse
+import com.antigravity.launcher.data.ImportGithubWorkspaceRequest
 import com.antigravity.launcher.data.McpListResponse
 import com.antigravity.launcher.data.McpPatchRequest
 import com.antigravity.launcher.data.McpUpsertRequest
 import com.antigravity.launcher.data.ModelsResponse
+import com.antigravity.launcher.data.PublishGithubWorkspaceRequest
 import com.antigravity.launcher.data.SessionRenameRequest
 import com.antigravity.launcher.data.SessionsResponse
 import com.antigravity.launcher.data.SkillPatchRequest
@@ -110,6 +113,11 @@ class BridgeClient {
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
+    private val longOpHttpClient: OkHttpClient = httpClient.newBuilder()
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
     @Volatile
     private var activeSocket: WebSocket? = null
 
@@ -126,18 +134,110 @@ class BridgeClient {
         port: Int,
         token: String,
         name: String,
-        initGit: Boolean = true
+        initGit: Boolean = true,
+        createGithubRepo: Boolean = false,
+        githubPrivate: Boolean = true,
+        githubDescription: String = ""
     ): Result<CreateWorkspaceResponse> = withContext(Dispatchers.IO) {
         runCatching {
-            val payload = json.encodeToString(CreateWorkspaceRequest(name = name, initGit = initGit))
-                .toRequestBody(jsonMediaType)
+            val payload = json.encodeToString(
+                CreateWorkspaceRequest(
+                    name = name,
+                    initGit = initGit,
+                    createGithubRepo = createGithubRepo,
+                    githubPrivate = githubPrivate,
+                    githubDescription = githubDescription
+                )
+            ).toRequestBody(jsonMediaType)
             val request = Request.Builder()
                 .url(BridgeFormatting.buildEndpointUrl(host, port, "api", "workspaces"))
                 .header("Authorization", "Bearer $token")
                 .post(payload)
                 .build()
 
-            httpClient.newCall(request).execute().use { response ->
+            val client = if (createGithubRepo) longOpHttpClient else httpClient
+            client.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorDetail(text, response.code))
+                }
+                json.decodeFromString<CreateWorkspaceResponse>(text)
+            }
+        }
+    }
+
+    suspend fun getGithubRepos(
+        host: String,
+        port: Int,
+        token: String,
+        query: String = ""
+    ): Result<GitHubReposResponse> {
+        val base = "${BridgeFormatting.httpBaseUrl(host, port)}/api/github/repos"
+        val url = if (query.isNotBlank()) {
+            "$base?query=${BridgeFormatting.encodeQueryParam(query.trim())}"
+        } else {
+            base
+        }
+        return getJson(url, token)
+    }
+
+    suspend fun importGithubWorkspace(
+        host: String,
+        port: Int,
+        token: String,
+        repoUrl: String,
+        folderName: String? = null,
+        branch: String? = null
+    ): Result<CreateWorkspaceResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(
+                ImportGithubWorkspaceRequest(
+                    repoUrl = repoUrl.trim(),
+                    folderName = folderName?.trim()?.ifBlank { null },
+                    branch = branch?.trim()?.ifBlank { null }
+                )
+            ).toRequestBody(jsonMediaType)
+            val request = Request.Builder()
+                .url(BridgeFormatting.buildEndpointUrl(host, port, "api", "workspaces", "import-github"))
+                .header("Authorization", "Bearer $token")
+                .post(payload)
+                .build()
+
+            longOpHttpClient.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorDetail(text, response.code))
+                }
+                json.decodeFromString<CreateWorkspaceResponse>(text)
+            }
+        }
+    }
+
+    suspend fun publishWorkspaceToGithub(
+        host: String,
+        port: Int,
+        token: String,
+        workspace: String,
+        repoName: String? = null,
+        private: Boolean = true,
+        description: String = ""
+    ): Result<CreateWorkspaceResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(
+                PublishGithubWorkspaceRequest(
+                    workspace = workspace.trim(),
+                    repoName = repoName?.trim()?.ifBlank { null },
+                    private = private,
+                    description = description.trim()
+                )
+            ).toRequestBody(jsonMediaType)
+            val request = Request.Builder()
+                .url(BridgeFormatting.buildEndpointUrl(host, port, "api", "workspaces", "publish-github"))
+                .header("Authorization", "Bearer $token")
+                .post(payload)
+                .build()
+
+            longOpHttpClient.newCall(request).execute().use { response ->
                 val text = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     throw IOException(extractErrorDetail(text, response.code))
